@@ -130,6 +130,16 @@ jobs:
             exit 1
           fi
 
+      - name: Cache Android SDK packages
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.android
+            /usr/local/lib/android/sdk/platforms/android-36
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/28.2.13676358
+          key: android-sdk-36-36.0.0-ndk28.2.13676358-v1
+
       - name: Install Android platform / build tools / NDK
         run: |
           set -euo pipefail

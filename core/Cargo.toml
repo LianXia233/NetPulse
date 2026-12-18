@@ -21,10 +21,16 @@ regex = "1"
 idna = "1"
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
 # 保留 unwind：FFI 入口与任务线程统一用 catch_unwind 兜底，
 # 避免单个 panic 直接终止整个 App。
 panic = "unwind"
+
+# 加密与 TLS 热路径单独提升优化级别，其余保持体积优先
+[profile.release.package.ring]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
