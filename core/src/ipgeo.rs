@@ -5,67 +5,245 @@
 //! 无本地文件时使用编译进二进制的国家/地区级种子库。
 
 use crate::http::{send, Req, ResolveCache};
-use crate::ipdb::{self, DbKind, Entry};
 use crate::ipdb::ipv4;
+use crate::ipdb::{self, DbKind, Entry};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-struct Cache {
-    key: String,
-    entries: Arc<Vec<Entry>>,
+/// 紧凑种子库：起止区间 + 国家代码 + 地区/城市/运营商去重池下标，
+/// 常驻约 8MB（原先把 42.8 万条记录解析成带 8 个 String 的 Entry，常驻约 75MB）。
+struct SeedDb {
+    start: Vec<u32>,
+    end: Vec<u32>,
+    code: Vec<[u8; 2]>,
+    region: Vec<u16>,
+    city: Vec<u16>,
+    isp: Vec<u16>,
+    regions: Vec<String>,
+    cities: Vec<String>,
+    isps: Vec<String>,
 }
 
-static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
-static SEED: OnceLock<Arc<Vec<Entry>>> = OnceLock::new();
+struct SeedHit {
+    start: u32,
+    end: u32,
+    code: String,
+    region: String,
+    city: String,
+    isp: String,
+}
 
-fn seed_entries() -> &'static Arc<Vec<Entry>> {
+fn intern(pool: &mut Vec<String>, map: &mut HashMap<String, u16>, value: &str) -> u16 {
+    if value.is_empty() {
+        return u16::MAX;
+    }
+    if let Some(&i) = map.get(value) {
+        return i;
+    }
+    let idx = pool.len() as u16;
+    pool.push(value.to_string());
+    map.insert(value.to_string(), idx);
+    idx
+}
+
+impl SeedDb {
+    fn parse(text: &str) -> SeedDb {
+        let mut db = SeedDb {
+            start: Vec::with_capacity(440_000),
+            end: Vec::with_capacity(440_000),
+            code: Vec::with_capacity(440_000),
+            region: Vec::with_capacity(440_000),
+            city: Vec::with_capacity(440_000),
+            isp: Vec::with_capacity(440_000),
+            regions: Vec::new(),
+            cities: Vec::new(),
+            isps: Vec::new(),
+        };
+        let mut region_map: HashMap<String, u16> = HashMap::new();
+        let mut city_map: HashMap<String, u16> = HashMap::new();
+        let mut isp_map: HashMap<String, u16> = HashMap::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split('\t');
+            let (Some(a), Some(b)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let parse_ip = |v: &str| -> Option<u32> {
+                let v = v.trim();
+                v.parse::<u32>().ok().or_else(|| ipv4(v))
+            };
+            let (Some(s), Some(e)) = (parse_ip(a), parse_ip(b)) else {
+                continue;
+            };
+            if e < s {
+                continue;
+            }
+            let c = it.next().unwrap_or("").as_bytes();
+            let cc = [*c.first().unwrap_or(&b' '), *c.get(1).unwrap_or(&b' ')];
+            let region = intern(
+                &mut db.regions,
+                &mut region_map,
+                it.next().unwrap_or("").trim(),
+            );
+            let city = intern(
+                &mut db.cities,
+                &mut city_map,
+                it.next().unwrap_or("").trim(),
+            );
+            let isp = intern(&mut db.isps, &mut isp_map, it.next().unwrap_or("").trim());
+            db.start.push(s);
+            db.end.push(e);
+            db.code.push(cc);
+            db.region.push(region);
+            db.city.push(city);
+            db.isp.push(isp);
+        }
+        // 保证按 start 升序（种子文件本身有序，这里兜底）。
+        if db.start.windows(2).any(|w| w[0] > w[1]) {
+            let mut order: Vec<usize> = (0..db.start.len()).collect();
+            order.sort_unstable_by_key(|&i| db.start[i]);
+            let mut ns = Vec::with_capacity(order.len());
+            let mut ne = Vec::with_capacity(order.len());
+            let mut nc = Vec::with_capacity(order.len());
+            let mut nr = Vec::with_capacity(order.len());
+            let mut nci = Vec::with_capacity(order.len());
+            let mut ni = Vec::with_capacity(order.len());
+            for i in order {
+                ns.push(db.start[i]);
+                ne.push(db.end[i]);
+                nc.push(db.code[i]);
+                nr.push(db.region[i]);
+                nci.push(db.city[i]);
+                ni.push(db.isp[i]);
+            }
+            db.start = ns;
+            db.end = ne;
+            db.code = nc;
+            db.region = nr;
+            db.city = nci;
+            db.isp = ni;
+        }
+        db
+    }
+
+    fn len(&self) -> usize {
+        self.start.len()
+    }
+
+    fn pool_get(pool: &[String], idx: u16) -> String {
+        pool.get(idx as usize).cloned().unwrap_or_default()
+    }
+
+    fn find(&self, ip: u32) -> Option<SeedHit> {
+        let idx = self.start.partition_point(|&s| s <= ip);
+        if idx == 0 {
+            return None;
+        }
+        let i = idx - 1;
+        if ip > self.end[i] {
+            return None;
+        }
+        let c = &self.code[i];
+        let code = String::from_utf8_lossy(&c[..]).trim().to_string();
+        Some(SeedHit {
+            start: self.start[i],
+            end: self.end[i],
+            code,
+            region: Self::pool_get(&self.regions, self.region[i]),
+            city: Self::pool_get(&self.cities, self.city[i]),
+            isp: Self::pool_get(&self.isps, self.isp[i]),
+        })
+    }
+}
+
+static CACHE: OnceLock<Mutex<HashMap<String, Arc<Vec<Entry>>>>> = OnceLock::new();
+static SEED: OnceLock<Arc<SeedDb>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<String, Arc<Vec<Entry>>>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn seed_db() -> &'static Arc<SeedDb> {
     SEED.get_or_init(|| {
         let gz = include_bytes!("../assets/ipdb_seed.tsv.gz");
         let mut dec = flate2::read::GzDecoder::new(&gz[..]);
         let mut text = String::new();
         let _ = dec.read_to_string(&mut text);
-        Arc::new(ipdb::parse_any("seed.tsv", text.as_bytes()).unwrap_or_default())
+        Arc::new(SeedDb::parse(&text))
     })
 }
 
 fn cache_key(path: &str) -> String {
     match fs::metadata(path) {
         Ok(m) => {
-            let modified = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let modified = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             format!("{}:{}:{}", path, modified, m.len())
         }
-        Err(_) => format!("{}:seed", path),
+        Err(_) => format!("{}:missing", path),
     }
 }
 
-fn load(path: &str) -> Arc<Vec<Entry>> {
+/// 读取并缓存外部库文件；解析在锁外进行，不会阻塞其它路径的并发查询。
+fn load_entries(path: &str) -> Option<Arc<Vec<Entry>>> {
+    if path.is_empty() || !Path::new(path).exists() {
+        return None;
+    }
     let key = cache_key(path);
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap();
-    if let Some(c) = guard.as_ref() {
-        if c.key == key {
-            return c.entries.clone();
+    {
+        let guard = cache().lock().unwrap();
+        if let Some(hit) = guard.get(&key) {
+            return Some(hit.clone());
         }
     }
-    let entries = if Path::new(path).exists() {
-        match fs::read(path) {
-            Ok(raw) => Arc::new(ipdb::parse_any(path, &raw).unwrap_or_default()),
-            Err(_) => seed_entries().clone(),
+    let raw = fs::read(path).ok()?;
+    let entries = Arc::new(ipdb::parse_any(path, &raw).unwrap_or_default());
+    {
+        let mut guard = cache().lock().unwrap();
+        if guard.len() >= 4 {
+            guard.clear();
         }
-    } else {
-        seed_entries().clone()
-    };
-    *guard = Some(Cache { key, entries: entries.clone() });
-    entries
+        guard.insert(key, entries.clone());
+    }
+    Some(entries)
 }
 
-fn find(entries: &[Entry], ip: u32) -> Option<Entry> {
-    ipdb::find(entries, ip).cloned()
+/// 统一查询入口：外部库存在则查外部库，否则退回内置种子库。
+fn resolve_entry(path: &str, ip: u32) -> Option<Entry> {
+    if let Some(entries) = load_entries(path) {
+        return ipdb::find(&entries, ip).cloned();
+    }
+    seed_db().find(ip).map(|h| Entry {
+        start: h.start,
+        end: h.end,
+        country: h.code,
+        region: h.region,
+        city: h.city,
+        isp: h.isp,
+        extra: String::new(),
+        lat: String::new(),
+        lon: String::new(),
+    })
+}
+
+fn entry_count(path: &str) -> usize {
+    match load_entries(path) {
+        Some(entries) => entries.len(),
+        None => seed_db().len(),
+    }
 }
 
 fn country_name(code: &str) -> String {
@@ -337,16 +515,24 @@ fn extract_ip(body: &str, v6: bool) -> Option<String> {
         } else if !token.is_empty() {
             let t = token.trim_matches(|c| c == '.' || c == ':');
             if v6 {
-                if let Ok(ip) = t.parse::<std::net::Ipv6Addr>() { return Some(ip.to_string()); }
-            } else if let Ok(ip) = t.parse::<std::net::Ipv4Addr>() { return Some(ip.to_string()); }
+                if let Ok(ip) = t.parse::<std::net::Ipv6Addr>() {
+                    return Some(ip.to_string());
+                }
+            } else if let Ok(ip) = t.parse::<std::net::Ipv4Addr>() {
+                return Some(ip.to_string());
+            }
             token.clear();
         }
     }
     if !token.is_empty() {
         let t = token.trim_matches(|c| c == '.' || c == ':');
         if v6 {
-            if let Ok(ip) = t.parse::<std::net::Ipv6Addr>() { return Some(ip.to_string()); }
-        } else if let Ok(ip) = t.parse::<std::net::Ipv4Addr>() { return Some(ip.to_string()); }
+            if let Ok(ip) = t.parse::<std::net::Ipv6Addr>() {
+                return Some(ip.to_string());
+            }
+        } else if let Ok(ip) = t.parse::<std::net::Ipv4Addr>() {
+            return Some(ip.to_string());
+        }
     }
     None
 }
@@ -357,14 +543,28 @@ pub fn info(args: &Value) -> Result<Value, String> {
         return Err("缺少库路径".into());
     }
     let local = Path::new(path).exists();
-    let entries = load(path);
+    let count = entry_count(path);
     let mut source = String::new();
     let mut updated: u64 = 0;
     let mut format = String::new();
+    let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if local {
-        if let Ok(head_raw) = fs::read(path) {
+        // 只读文件头：最多 512 字节足够判断格式并解析 #source/#updated，
+        // 不能为这几十字节把上百 MB 的库整文件读进内存。
+        let mut head_raw = vec![0u8; 512];
+        let mut filled = 0usize;
+        if let Ok(mut f) = fs::File::open(path) {
+            while filled < head_raw.len() {
+                match f.read(&mut head_raw[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            head_raw.truncate(filled);
             let head = &head_raw[..head_raw.len().min(64)];
-            format = format!("{:?}", ipdb::detect_kind(path, head, head_raw.len() as u64));
+            format = format!("{:?}", ipdb::detect_kind(path, head, size));
             if let Ok(text) = String::from_utf8(head_raw[..head_raw.len().min(512)].to_vec()) {
                 for line in text.lines().take(6) {
                     if let Some(v) = line.strip_prefix("#source\t") {
@@ -381,12 +581,12 @@ pub fn info(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "builtin": !local,
         "path": path,
-        "count": entries.len(),
+        "count": count,
         "source": if source.is_empty() {
             if local { "本地 IP 库".to_string() } else { "内置国家/地区库".to_string() }
         } else { source },
         "updated": updated,
-        "size": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+        "size": size,
         "format": if local { kind_label } else { "builtin-seed".to_string() },
     }))
 }
@@ -395,9 +595,8 @@ pub fn lookup(args: &Value) -> Result<Value, String> {
     let ip = args["ip"].as_str().ok_or("缺少 IP")?;
     let ipn = ipv4(ip).ok_or("仅支持 IPv4 地址")?;
     let path = args["path"].as_str().unwrap_or("");
-    let entries = load(path);
     let builtin = !Path::new(path).exists();
-    match find(&entries, ipn) {
+    match resolve_entry(path, ipn) {
         Some(e) => Ok(json!({
             "found": true,
             "ip": ip,
@@ -415,13 +614,19 @@ pub fn lookup(args: &Value) -> Result<Value, String> {
 }
 
 pub fn lookup_many(args: &Value) -> Result<Value, String> {
-    let ips: Vec<String> = args["ips"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect()).unwrap_or_default();
+    let ips: Vec<String> = args["ips"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
     let path = args["path"].as_str().unwrap_or("");
-    let entries = load(path);
     let builtin = !Path::new(path).exists();
     let mut out = Vec::with_capacity(ips.len());
     for ip in ips {
-        match ipv4(&ip).and_then(|n| ipdb::find(&entries, n).cloned()) {
+        match ipv4(&ip).and_then(|n| resolve_entry(path, n)) {
             Some(e) => out.push(json!({
                 "ip": ip, "found": true, "country_code": e.country,
                 "country": country_name(&e.country), "region": e.region,
@@ -443,19 +648,25 @@ pub fn update(args: &Value) -> Result<Value, String> {
     let mut req = Req::new("GET", url);
     req.read_timeout = Duration::from_secs(90);
     req.connect_timeout = Duration::from_secs(10);
-    req.headers.push(("Accept-Encoding".into(), "identity".into()));
+    req.headers
+        .push(("Accept-Encoding".into(), "identity".into()));
     let resp = send(&req, &http_cache())?;
     if resp.status != 200 {
         return Err(format!("下载失败 HTTP {}", resp.status));
     }
-    if let Some(len) = resp.header("content-length").and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(len) = resp
+        .header("content-length")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
         if len > 192 * 1024 * 1024 {
             return Err("位置库文件过大（>192MB）".into());
         }
     }
     let mut raw = Vec::new();
     let mut limited = resp.reader.take(192 * 1024 * 1024);
-    limited.read_to_end(&mut raw).map_err(|e| format!("读取失败: {}", e))?;
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取失败: {}", e))?;
     if raw.is_empty() {
         return Err("下载内容为空".into());
     }
@@ -484,7 +695,10 @@ pub fn update(args: &Value) -> Result<Value, String> {
         kind,
         DbKind::Qqwry | DbKind::Xdb | DbKind::Ip2Proxy | DbKind::Mmdb
     );
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     if let Some(dir) = Path::new(path).parent() {
         let _ = fs::create_dir_all(dir);
     }
@@ -508,9 +722,7 @@ pub fn update(args: &Value) -> Result<Value, String> {
         fs::write(&tmp, out).map_err(|e| format!("写入失败: {e}"))?;
     }
     fs::rename(&tmp, path).map_err(|e| format!("保存失败: {e}"))?;
-    if let Some(c) = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap().as_mut() {
-        c.key.clear();
-    }
+    cache().lock().unwrap().clear();
     Ok(json!({
         "ok": true, "count": entries.len(), "bytes": payload.len(),
         "updated": now, "source": url,
@@ -541,7 +753,11 @@ fn probe_group(v6: bool, urls: &[&str]) -> Value {
                         source = (*url).to_string();
                         break;
                     }
-                    errors.push(format!("{} 返回内容无 {} 地址", url, if v6 { "IPv6" } else { "IPv4" }));
+                    errors.push(format!(
+                        "{} 返回内容无 {} 地址",
+                        url,
+                        if v6 { "IPv6" } else { "IPv4" }
+                    ));
                 }
             }
             Ok(r) => errors.push(format!("{} HTTP {}", url, r.status)),
@@ -555,23 +771,32 @@ fn probe_group(v6: bool, urls: &[&str]) -> Value {
 /// 四个探测任务并发执行，避免多个慢接口串联拖长首页刷新。
 pub fn egress(_args: &Value) -> Result<Value, String> {
     let specs: Vec<(&str, bool, Vec<&str>)> = vec![
-        ("ipv4_cn", false, vec![
-            "https://myip.ipip.net",
-            "https://my.ip.cn/",
-        ]),
-        ("ipv4_intl", false, vec![
-            "https://api.ipify.org?format=json",
-            "https://ipinfo.io/ip",
-            "https://api.ip.sb/jsonip",
-            "https://www.cloudflare.com/cdn-cgi/trace",
-            "https://ifconfig.me/ip",
-        ]),
-        ("ipv6_intl", true, vec![
-            "https://api6.ipify.org?format=json",
-            "https://v6.ident.me/",
-            "https://www.cloudflare.com/cdn-cgi/trace",
-            "https://ifconfig.me/ip",
-        ]),
+        (
+            "ipv4_cn",
+            false,
+            vec!["https://myip.ipip.net", "https://my.ip.cn/"],
+        ),
+        (
+            "ipv4_intl",
+            false,
+            vec![
+                "https://api.ipify.org?format=json",
+                "https://ipinfo.io/ip",
+                "https://api.ip.sb/jsonip",
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                "https://ifconfig.me/ip",
+            ],
+        ),
+        (
+            "ipv6_intl",
+            true,
+            vec![
+                "https://api6.ipify.org?format=json",
+                "https://v6.ident.me/",
+                "https://www.cloudflare.com/cdn-cgi/trace",
+                "https://ifconfig.me/ip",
+            ],
+        ),
     ];
     let mut handles = Vec::new();
     for (key, v6, urls) in specs {
@@ -591,10 +816,26 @@ pub fn egress(_args: &Value) -> Result<Value, String> {
             probes.insert(key.to_string(), value);
         }
     }
-    let ipv4_cn = probes.get("ipv4_cn").and_then(|v| v["ip"].as_str()).unwrap_or("").to_string();
-    let ipv4_intl = probes.get("ipv4_intl").and_then(|v| v["ip"].as_str()).unwrap_or("").to_string();
-    let ipv6 = probes.get("ipv6_intl").and_then(|v| v["ip"].as_str()).unwrap_or("").to_string();
-    let ipv4 = if !ipv4_cn.is_empty() { ipv4_cn.clone() } else { ipv4_intl.clone() };
+    let ipv4_cn = probes
+        .get("ipv4_cn")
+        .and_then(|v| v["ip"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let ipv4_intl = probes
+        .get("ipv4_intl")
+        .and_then(|v| v["ip"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let ipv6 = probes
+        .get("ipv6_intl")
+        .and_then(|v| v["ip"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let ipv4 = if !ipv4_cn.is_empty() {
+        ipv4_cn.clone()
+    } else {
+        ipv4_intl.clone()
+    };
     Ok(json!({
         "ipv4": ipv4,
         "ipv4_cn": ipv4_cn,
@@ -608,16 +849,27 @@ pub fn egress(_args: &Value) -> Result<Value, String> {
 /// 域名解析：同时返回 A 与 AAAA，带 DNS 服务器与耗时。
 pub fn resolve_host(args: &Value) -> Result<Value, String> {
     let host = args["host"].as_str().ok_or("缺少域名")?;
-    let servers: Vec<String> = args["servers"].as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+    let servers: Vec<String> = args["servers"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_else(|| vec!["223.5.5.5".into(), "119.29.29.29".into()]);
     let mut out = json!({"host": host, "ipv4": [], "ipv6": []});
     for (key, qtype) in [("ipv4", 1u16), ("ipv6", 28u16)] {
         match crate::dns::resolve_with_servers(host, &servers, qtype, Duration::from_secs(4), 0) {
             Ok(a) => {
-                let items: Vec<Value> = a.ips.iter().map(|ip| json!({
-                    "ip": ip.to_string(), "server": a.server, "ms": a.elapsed_ms
-                })).collect();
+                let items: Vec<Value> = a
+                    .ips
+                    .iter()
+                    .map(|ip| {
+                        json!({
+                            "ip": ip.to_string(), "server": a.server, "ms": a.elapsed_ms
+                        })
+                    })
+                    .collect();
                 out[key] = json!(items);
             }
             Err(e) => {
@@ -629,18 +881,21 @@ pub fn resolve_host(args: &Value) -> Result<Value, String> {
     Ok(out)
 }
 
-
 fn fetch_json(url: &str) -> Result<Value, String> {
     let mut req = Req::new("GET", url);
     req.read_timeout = Duration::from_secs(8);
     req.connect_timeout = Duration::from_secs(5);
-    req.headers.push(("Accept".into(), "application/json".into()));
+    req.headers
+        .push(("Accept".into(), "application/json".into()));
     let resp = send(&req, &http_cache())?;
     if resp.status != 200 {
         return Err(format!("HTTP {}", resp.status));
     }
     let mut body = String::new();
-    resp.reader.take(2 * 1024 * 1024).read_to_string(&mut body).map_err(|e| e.to_string())?;
+    resp.reader
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
     serde_json::from_str(body.trim()).map_err(|e| format!("响应不是 JSON: {}", e))
 }
 
@@ -710,9 +965,17 @@ fn normalize_api(ip: &str, d: &Value) -> Option<Value> {
     // proxycheck.io：顶层 status + 以 IP 为键的节点
     if s("status") == "ok" || s("status") == "denied" {
         if let Some(node) = d.get(ip).and_then(|v| v.as_object()) {
-            let g = |k: &str| node.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let g = |k: &str| {
+                node.get(k)
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
             let lat = node.get("latitude").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let lon = node.get("longitude").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let lon = node
+                .get("longitude")
+                .and_then(|x| x.as_f64())
+                .unwrap_or(0.0);
             if !g("country").is_empty() || !g("isocode").is_empty() {
                 let proxy = g("proxy");
                 let ptype = g("type");
@@ -738,56 +1001,67 @@ fn normalize_api(ip: &str, d: &Value) -> Option<Value> {
         && s("is_bogon") != "true"
         && d["is_bogon"].as_bool() != Some(true)
     {
-            let g = |k: &str| d[k].as_str().unwrap_or("").to_string();
-            let asn = &d["asn"];
-            let company = &d["company"];
-            // asn 字段两种形态："AS15169 Google LLC" 字符串（免费）或嵌套对象（完整）
-            let asn_text = if asn.is_string() {
-                asn.as_str().unwrap_or("").to_string()
-            } else {
-                asn["organization"].as_str().unwrap_or("").to_string()
-            };
-            let asn_num = asn_text.split(' ').next().unwrap_or("").to_string();
-            let country_name_free = g("country");
-            let cc_free = if s("country_code").is_empty() {
-                country_iso2(&country_name_free)
-            } else {
-                s("country_code")
-            };
-            let mut proxy_type = String::new();
-            if d["is_vpn"].as_bool() == Some(true) { proxy_type.push_str("VPN "); }
-            if d["is_proxy"].as_bool() == Some(true) { proxy_type.push_str("PROXY "); }
-            if d["is_tor"].as_bool() == Some(true) { proxy_type.push_str("TOR "); }
-            if d["is_datacenter"].as_bool() == Some(true) { proxy_type.push_str("DCH "); }
-            let proxy_type = proxy_type.trim().to_string();
-            let as_field = if asn_num.is_empty() {
-                asn["route"].as_str().unwrap_or("").to_string()
-            } else {
-                asn_num
-            };
-            let isp = company
-                .as_str()
-                .or(company["name"].as_str())
-                .or(asn["organization"].as_str())
-                .unwrap_or("")
-                .to_string();
-            return Some(json!({
-                "status": "success", "query": ip,
-                "country": country_name_free, "countryCode": cc_free,
-                "regionName": g("region"), "city": g("city"),
-                "isp": isp,
-                "org": company.as_str().unwrap_or(company["name"].as_str().unwrap_or("")),
-                "as": as_field,
-                "lat": d["latitude"].as_f64().unwrap_or(0.0),
-                "lon": d["longitude"].as_f64().unwrap_or(0.0),
-                "timezone": s("timezone"),
-                "proxy_type": proxy_type,
-                "risk": d["risk_score"].as_i64().unwrap_or(-1),
-            }));
+        let g = |k: &str| d[k].as_str().unwrap_or("").to_string();
+        let asn = &d["asn"];
+        let company = &d["company"];
+        // asn 字段两种形态："AS15169 Google LLC" 字符串（免费）或嵌套对象（完整）
+        let asn_text = if asn.is_string() {
+            asn.as_str().unwrap_or("").to_string()
+        } else {
+            asn["organization"].as_str().unwrap_or("").to_string()
+        };
+        let asn_num = asn_text.split(' ').next().unwrap_or("").to_string();
+        let country_name_free = g("country");
+        let cc_free = if s("country_code").is_empty() {
+            country_iso2(&country_name_free)
+        } else {
+            s("country_code")
+        };
+        let mut proxy_type = String::new();
+        if d["is_vpn"].as_bool() == Some(true) {
+            proxy_type.push_str("VPN ");
+        }
+        if d["is_proxy"].as_bool() == Some(true) {
+            proxy_type.push_str("PROXY ");
+        }
+        if d["is_tor"].as_bool() == Some(true) {
+            proxy_type.push_str("TOR ");
+        }
+        if d["is_datacenter"].as_bool() == Some(true) {
+            proxy_type.push_str("DCH ");
+        }
+        let proxy_type = proxy_type.trim().to_string();
+        let as_field = if asn_num.is_empty() {
+            asn["route"].as_str().unwrap_or("").to_string()
+        } else {
+            asn_num
+        };
+        let isp = company
+            .as_str()
+            .or(company["name"].as_str())
+            .or(asn["organization"].as_str())
+            .unwrap_or("")
+            .to_string();
+        return Some(json!({
+            "status": "success", "query": ip,
+            "country": country_name_free, "countryCode": cc_free,
+            "regionName": g("region"), "city": g("city"),
+            "isp": isp,
+            "org": company.as_str().unwrap_or(company["name"].as_str().unwrap_or("")),
+            "as": as_field,
+            "lat": d["latitude"].as_f64().unwrap_or(0.0),
+            "lon": d["longitude"].as_f64().unwrap_or(0.0),
+            "timezone": s("timezone"),
+            "proxy_type": proxy_type,
+            "risk": d["risk_score"].as_i64().unwrap_or(-1),
+        }));
     }
-// IP.SB (ip.sb geoip)：asn 数字 + organization
+    // IP.SB (ip.sb geoip)：asn 数字 + organization
     if d["asn"].is_u64() && !s("country_code").is_empty() && !d["asn"].is_object() {
-        let asn = d["asn"].as_u64().map(|v| format!("AS{v}")).unwrap_or_default();
+        let asn = d["asn"]
+            .as_u64()
+            .map(|v| format!("AS{v}"))
+            .unwrap_or_default();
         return Some(json!({
             "status": "success", "query": ip,
             "country": s("country"), "countryCode": s("country_code"),
@@ -838,7 +1112,10 @@ fn normalize_api(ip: &str, d: &Value) -> Option<Value> {
         let loc = s("loc");
         let mut lat = String::new();
         let mut lon = String::new();
-        if let Some((a, b)) = loc.split_once(',') { lat = a.to_string(); lon = b.to_string(); }
+        if let Some((a, b)) = loc.split_once(',') {
+            lat = a.to_string();
+            lon = b.to_string();
+        }
         return Some(json!({
             "status": "success", "query": ip,
             "country": "", "countryCode": s("country"),
@@ -859,9 +1136,19 @@ fn api_auto_one(ip: &str, custom: Option<&str>) -> Result<Value, String> {
         } else if ep.contains("%s") {
             ep.replace("%s", ip)
         } else {
-            format!("{}{}", ep, if ep.contains('?') { format!("&ip={}", ip) } else { format!("?ip={}", ip) })
+            format!(
+                "{}{}",
+                ep,
+                if ep.contains('?') {
+                    format!("&ip={}", ip)
+                } else {
+                    format!("?ip={}", ip)
+                }
+            )
         };
-        match fetch_json(&url).and_then(|v| normalize_api(ip, &v).ok_or("自定义 API 字段不兼容".to_string())) {
+        match fetch_json(&url)
+            .and_then(|v| normalize_api(ip, &v).ok_or("自定义 API 字段不兼容".to_string()))
+        {
             Ok(v) => return Ok(v),
             Err(e) => last = e,
         }
@@ -897,10 +1184,17 @@ pub fn api_auto(args: &Value) -> Result<Value, String> {
 
 /// 批量在线查询；每个 IP 在线源并发，互不阻塞。
 pub fn api_auto_batch(args: &Value) -> Result<Value, String> {
-    let ips: Vec<String> = args["ips"].as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+    let ips: Vec<String> = args["ips"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
-    if ips.is_empty() { return Ok(json!({"items": []})); }
+    if ips.is_empty() {
+        return Ok(json!({"items": []}));
+    }
     let custom = args["endpoint"].as_str().map(|s| s.to_string());
     let requested = ips.len();
     let mut handles = Vec::new();
@@ -913,12 +1207,13 @@ pub fn api_auto_batch(args: &Value) -> Result<Value, String> {
     let mut items = Vec::new();
     for h in handles {
         if let Ok(v) = h.join() {
-            if !v.is_null() { items.push(v); }
+            if !v.is_null() {
+                items.push(v);
+            }
         }
     }
     Ok(json!({"items": items, "requested": requested}))
 }
-
 
 /// IP 类型 / 原生检测：ipinfo demo 的 ASN type、privacy、anycast 与注册国对比。
 pub fn ip_type(args: &Value) -> Result<Value, String> {
@@ -927,14 +1222,23 @@ pub fn ip_type(args: &Value) -> Result<Value, String> {
     let mut req = Req::new("GET", &url);
     req.read_timeout = Duration::from_secs(8);
     req.connect_timeout = Duration::from_secs(4);
-    req.headers.push(("Accept".into(), "application/json".into()));
+    req.headers
+        .push(("Accept".into(), "application/json".into()));
     let resp = send(&req, &http_cache())?;
-    if resp.status != 200 { return Err(format!("HTTP {}", resp.status)); }
+    if resp.status != 200 {
+        return Err(format!("HTTP {}", resp.status));
+    }
     let mut body = String::new();
-    resp.reader.take(4 * 1024 * 1024).read_to_string(&mut body).map_err(|e| e.to_string())?;
-    let root: Value = serde_json::from_str(body.trim()).map_err(|e| format!("响应不是 JSON: {}", e))?;
+    resp.reader
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    let root: Value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("响应不是 JSON: {}", e))?;
     let d = &root["data"];
-    if d.is_null() { return Ok(json!({"found": false, "ip": ip})); }
+    if d.is_null() {
+        return Ok(json!({"found": false, "ip": ip}));
+    }
     let country = d["country"].as_str().unwrap_or("");
     let abuse_country = d["abuse"]["country"].as_str().unwrap_or("");
     let anycast = d["is_anycast"].as_bool().unwrap_or(false);
@@ -968,12 +1272,24 @@ pub fn ip_type(args: &Value) -> Result<Value, String> {
         (None, "原生状态未知")
     };
     let mut score: i32 = 100;
-    if hosting { score -= 42; }
-    if vpn { score -= 35; }
-    if proxy { score -= 35; }
-    if tor { score -= 60; }
-    if relay { score -= 20; }
-    if anycast { score -= 8; }
+    if hosting {
+        score -= 42;
+    }
+    if vpn {
+        score -= 35;
+    }
+    if proxy {
+        score -= 35;
+    }
+    if tor {
+        score -= 60;
+    }
+    if relay {
+        score -= 20;
+    }
+    if anycast {
+        score -= 8;
+    }
     score = score.clamp(0, 100);
     Ok(json!({
         "found": true, "ip": ip,
@@ -993,26 +1309,41 @@ pub fn ip_type(args: &Value) -> Result<Value, String> {
 
 pub fn api(args: &Value) -> Result<Value, String> {
     let ip = args["ip"].as_str().ok_or("缺少 IP")?;
-    let endpoint = args["endpoint"].as_str().filter(|s| !s.is_empty())
+    let endpoint = args["endpoint"]
+        .as_str()
+        .filter(|s| !s.is_empty())
         .unwrap_or("https://ipwho.is/{ip}");
     let url = if endpoint.contains("{ip}") {
         endpoint.replace("{ip}", ip)
     } else if endpoint.contains("%s") {
         endpoint.replace("%s", ip)
     } else {
-        format!("{}{}", endpoint, if endpoint.contains('?') { format!("&ip={}", ip) } else { format!("?ip={}", ip) })
+        format!(
+            "{}{}",
+            endpoint,
+            if endpoint.contains('?') {
+                format!("&ip={}", ip)
+            } else {
+                format!("?ip={}", ip)
+            }
+        )
     };
     let mut req = Req::new("GET", &url);
     req.read_timeout = Duration::from_secs(10);
     req.connect_timeout = Duration::from_secs(6);
-    req.headers.push(("Accept".into(), "application/json".into()));
+    req.headers
+        .push(("Accept".into(), "application/json".into()));
     let resp = send(&req, &http_cache())?;
     if resp.status != 200 {
         return Err(format!("HTTP {}", resp.status));
     }
     let mut body = String::new();
-    resp.reader.take(2 * 1024 * 1024).read_to_string(&mut body).map_err(|e| e.to_string())?;
-    let data: Value = serde_json::from_str(body.trim()).map_err(|e| format!("响应不是 JSON: {}", e))?;
+    resp.reader
+        .take(2 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
+    let data: Value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("响应不是 JSON: {}", e))?;
     // 不同源字段差异较大，统一成 ip-api 风格，UI 只处理一种结构。
     let data = normalize_api(ip, &data).unwrap_or(data);
     Ok(json!({"ok": true, "endpoint": url, "data": data}))
@@ -1028,5 +1359,17 @@ mod tests {
         assert_eq!(ipv4("255.255.255.255"), Some(u32::MAX));
         assert_eq!(ipv4("256.1.1.1"), None);
         assert_eq!(ipv4("1.2.3"), None);
+    }
+
+    #[test]
+    fn seed_db_is_compact_and_matches_known_prefix() {
+        let db = seed_db();
+        assert!(db.len() > 420_000, "seed entries: {}", db.len());
+        let hit = db
+            .find(ipv4("1.0.1.1").unwrap())
+            .expect("1.0.1.1 should hit seed");
+        assert_eq!(hit.code, "CN");
+        assert_eq!(hit.city, "福州市");
+        assert!(db.find(ipv4("255.255.255.255").unwrap()).is_some());
     }
 }
