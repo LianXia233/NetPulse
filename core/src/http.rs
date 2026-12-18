@@ -4,10 +4,10 @@
 
 use crate::dns;
 use std::collections::HashMap;
-use std::io::{self, Read, Write};
+use std::ffi::CString;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::io::FromRawFd;
-use std::ffi::CString;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -114,11 +114,14 @@ pub fn parse_url(u: &str) -> Result<ParsedUrl, String> {
     let host = if host.parse::<IpAddr>().is_ok() {
         host
     } else {
-        idna::domain_to_ascii(&host)
-            .unwrap_or_else(|_| host.to_ascii_lowercase())
+        idna::domain_to_ascii(&host).unwrap_or_else(|_| host.to_ascii_lowercase())
     };
     if host.is_empty() {
         return Err("URL 缺少主机".into());
+    }
+    // 路径会原样拼进 HTTP 请求行；任何控制字符/空格都可能导致请求行截断或请求头注入。
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("URL 路径包含非法字符（空格或控制字符）".into());
     }
     Ok(ParsedUrl {
         scheme,
@@ -254,11 +257,12 @@ impl ResolveCache {
             for qtype in qtypes {
                 match pref {
                     // 单链路模式：首选 DNS 优先，逐台回退。
-                    Some(start) => match dns::query_ordered(host, &self.servers, qtype, self.timeout, start)
-                    {
-                        Ok(a) => answers.push(a),
-                        Err(e) => last = e,
-                    },
+                    Some(start) => {
+                        match dns::query_ordered(host, &self.servers, qtype, self.timeout, start) {
+                            Ok(a) => answers.push(a),
+                            Err(e) => last = e,
+                        }
+                    }
                     None => {
                         if self.dns_mode == "primary" {
                             for server in &self.servers {
@@ -271,7 +275,12 @@ impl ResolveCache {
                                 }
                             }
                         } else {
-                            answers.extend(dns::query_all(host, &self.servers, qtype, self.timeout));
+                            answers.extend(dns::query_all(
+                                host,
+                                &self.servers,
+                                qtype,
+                                self.timeout,
+                            ));
                         }
                     }
                 }
@@ -308,7 +317,12 @@ impl ResolveCache {
             let server = servers_used.join(" / ");
             self.map.lock().unwrap().insert(
                 key,
-                CacheEntry { ips: ips.clone(), at: Instant::now(), server: server.clone(), ms: max_ms },
+                CacheEntry {
+                    ips: ips.clone(),
+                    at: Instant::now(),
+                    server: server.clone(),
+                    ms: max_ms,
+                },
             );
             return Ok((ips, server, max_ms));
         }
@@ -326,7 +340,12 @@ impl ResolveCache {
             if !ips.is_empty() {
                 self.map.lock().unwrap().insert(
                     key,
-                    CacheEntry { ips: ips.clone(), at: Instant::now(), server: "system".into(), ms: 0 },
+                    CacheEntry {
+                        ips: ips.clone(),
+                        at: Instant::now(),
+                        server: "system".into(),
+                        ms: 0,
+                    },
                 );
                 return Ok((ips, "system".into(), 0));
             }
@@ -381,6 +400,10 @@ pub struct Req {
     pub bind_if: String,
     /// 请求体实际写出的字节回调，用于上传测速的实时速率采样。
     pub write_progress: Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>>,
+    /// 是否允许 keep-alive 连接复用（默认开启）。
+    pub reuse: bool,
+    /// 禁止访问回环/私网/链路本地地址（供页面/插件发起的 web_fetch 做 SSRF 防护）。
+    pub block_private: bool,
 }
 
 impl Req {
@@ -400,6 +423,8 @@ impl Req {
             bind_ip: None,
             bind_if: String::new(),
             write_progress: None,
+            reuse: true,
+            block_private: false,
         }
     }
 
@@ -412,6 +437,10 @@ impl Req {
                 "authorization" | "cookie" | "proxy-authorization"
             )
         });
+        // 跨域重定向后目标主机已变：原先固定的 IP/DNS 归属不再适用，
+        // 否则会带着新域名 SNI 去连旧 IP，TLS 校验必然失败。
+        next.pin_ip = None;
+        next.pin_dns = None;
         next
     }
 }
@@ -444,16 +473,28 @@ pub fn connect_tcp(
     bind_if: &str,
 ) -> Result<TcpStream, String> {
     unsafe {
-        let domain = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+        let domain = if addr.is_ipv4() {
+            libc::AF_INET
+        } else {
+            libc::AF_INET6
+        };
         let fd = libc::socket(domain, libc::SOCK_STREAM, 0);
         if fd < 0 {
-            return Err(format!("创建 socket 失败: {}", std::io::Error::last_os_error()));
+            return Err(format!(
+                "创建 socket 失败: {}",
+                std::io::Error::last_os_error()
+            ));
         }
-        let close = |fd: libc::c_int| { libc::close(fd); };
+        let close = |fd: libc::c_int| {
+            libc::close(fd);
+        };
         if !bind_if.trim().is_empty() {
             let name = match CString::new(bind_if.trim().as_bytes()) {
                 Ok(v) => v,
-                Err(_) => { close(fd); return Err("网卡名无效".into()); }
+                Err(_) => {
+                    close(fd);
+                    return Err("网卡名无效".into());
+                }
             };
             let rc = libc::setsockopt(
                 fd,
@@ -465,7 +506,10 @@ pub fn connect_tcp(
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 close(fd);
-                return Err(format!("绑定网卡 {} 失败: {}（通常需要 root 或系统权限）", bind_if, err));
+                return Err(format!(
+                    "绑定网卡 {} 失败: {}（通常需要 root 或系统权限）",
+                    bind_if, err
+                ));
             }
         }
         if let Some(ip) = bind_ip {
@@ -479,14 +523,22 @@ pub fn connect_tcp(
                     sa.sin_family = libc::AF_INET as libc::sa_family_t;
                     sa.sin_port = 0;
                     sa.sin_addr.s_addr = u32::from_ne_bytes(v4.octets());
-                    libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+                    libc::bind(
+                        fd,
+                        &sa as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
                 }
                 IpAddr::V6(v6) => {
                     let mut sa: libc::sockaddr_in6 = std::mem::zeroed();
                     sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
                     sa.sin6_port = 0;
                     sa.sin6_addr.s6_addr = v6.octets();
-                    libc::bind(fd, &sa as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
+                    libc::bind(
+                        fd,
+                        &sa as *const _ as *const libc::sockaddr,
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
                 }
             };
             if rc < 0 {
@@ -527,7 +579,11 @@ pub fn connect_tcp(
             return Err(format!("连接 {} 失败: {}", addr, err));
         }
         if rc < 0 {
-            let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
             let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
             let ready = libc::poll(&mut pfd, 1, ms);
             if ready <= 0 {
@@ -536,10 +592,20 @@ pub fn connect_tcp(
             }
             let mut err: libc::c_int = 0;
             let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, &mut err as *mut _ as *mut libc::c_void, &mut len);
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut err as *mut _ as *mut libc::c_void,
+                &mut len,
+            );
             if err != 0 {
                 close(fd);
-                return Err(format!("连接 {} 失败: {}", addr, std::io::Error::from_raw_os_error(err)));
+                return Err(format!(
+                    "连接 {} 失败: {}",
+                    addr,
+                    std::io::Error::from_raw_os_error(err)
+                ));
             }
         }
         libc::fcntl(fd, libc::F_SETFL, flags);
@@ -567,8 +633,8 @@ pub(crate) fn tls_config() -> Arc<rustls::ClientConfig> {
 /// 建立 TLS 连接，用于 DNS over TLS 等非 HTTP 场景。
 pub fn tls_connect(host: &str, ip: IpAddr, port: u16, timeout: Duration) -> Result<Conn, String> {
     let addr = SocketAddr::new(ip, port);
-    let tcp = connect_tcp(addr, timeout, None, "")
-        .map_err(|e| format!("TLS 连接 {}: {}", addr, e))?;
+    let tcp =
+        connect_tcp(addr, timeout, None, "").map_err(|e| format!("TLS 连接 {}: {}", addr, e))?;
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(timeout)).ok();
     tcp.set_write_timeout(Some(timeout)).ok();
@@ -580,77 +646,240 @@ pub fn tls_connect(host: &str, ip: IpAddr, port: u16, timeout: Duration) -> Resu
     };
     let tls = rustls::ClientConnection::new(cfg, server_name)
         .map_err(|e| format!("TLS 初始化失败: {}", e))?;
-    Ok(Conn(Box::new(rustls::StreamOwned::new(tls, tcp)) as Box<dyn RW>))
+    Ok(Conn(
+        Box::new(rustls::StreamOwned::new(tls, tcp)) as Box<dyn RW>
+    ))
 }
 
-fn read_line(r: &mut dyn Read) -> io::Result<String> {
-    let mut s = Vec::new();
-    let mut b = [0u8; 1];
+fn read_line<R: BufRead + ?Sized>(r: &mut R) -> io::Result<String> {
+    let mut out = Vec::new();
     loop {
-        r.read_exact(&mut b)?;
-        if b[0] == b'\n' {
-            break;
-        }
-        if b[0] != b'\r' {
-            s.push(b[0]);
-        }
-        if s.len() > 4096 {
+        let (done, used) = {
+            let available = match r.fill_buf() {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if available.is_empty() {
+                if out.is_empty() {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "连接已关闭"));
+                }
+                break;
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    out.extend_from_slice(&available[..i]);
+                    (true, i + 1)
+                }
+                None => {
+                    out.extend_from_slice(available);
+                    (false, available.len())
+                }
+            }
+        };
+        r.consume(used);
+        if out.len() > 64 * 1024 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "行过长"));
         }
+        if done {
+            break;
+        }
     }
-    Ok(String::from_utf8_lossy(&s).to_string())
+    if out.last() == Some(&b'\r') {
+        out.pop();
+    }
+    Ok(String::from_utf8_lossy(&out).to_string())
 }
 
-pub struct ChunkedReader<R: Read> {
-    inner: R,
-    remaining: usize,
-    done: bool,
+// ---------------- keep-alive 连接池 ----------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    scheme: String,
+    host: String,
+    port: u16,
+    /// pin_ip / bind_ip / bind_if 不同的连接不能混用。
+    endpoint: String,
 }
 
-impl<R: Read> ChunkedReader<R> {
-    pub fn new(inner: R) -> Self {
-        Self {
-            inner,
-            remaining: 0,
-            done: false,
+fn pool_key(parsed: &ParsedUrl, req: &Req) -> PoolKey {
+    PoolKey {
+        scheme: parsed.scheme.clone(),
+        host: parsed.host.clone(),
+        port: parsed.port,
+        endpoint: format!(
+            "{}|{}|{}",
+            req.pin_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            req.bind_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+            req.bind_if
+        ),
+    }
+}
+
+struct PooledConn {
+    reader: BufReader<Conn>,
+    since: Instant,
+}
+
+const POOL_MAX_IDLE_PER_KEY: usize = 4;
+const POOL_MAX_TOTAL: usize = 96;
+const POOL_TTL: Duration = Duration::from_secs(20);
+
+static POOL: OnceLock<Mutex<HashMap<PoolKey, Vec<PooledConn>>>> = OnceLock::new();
+
+fn pool() -> &'static Mutex<HashMap<PoolKey, Vec<PooledConn>>> {
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pool_take(key: &PoolKey) -> Option<BufReader<Conn>> {
+    let mut map = pool().lock().unwrap();
+    let list = map.get_mut(key)?;
+    while let Some(entry) = list.pop() {
+        if entry.since.elapsed() <= POOL_TTL && entry.reader.buffer().is_empty() {
+            return Some(entry.reader);
+        }
+    }
+    map.remove(key);
+    None
+}
+
+fn pool_put(key: PoolKey, reader: BufReader<Conn>) {
+    let mut map = pool().lock().unwrap();
+    let total: usize = map.values().map(|v| v.len()).sum();
+    if total >= POOL_MAX_TOTAL {
+        return;
+    }
+    let list = map.entry(key).or_default();
+    if list.len() >= POOL_MAX_IDLE_PER_KEY {
+        list.remove(0);
+    }
+    list.push(PooledConn {
+        reader,
+        since: Instant::now(),
+    });
+}
+
+enum BodyMode {
+    Length(u64),
+    Chunked {
+        remaining: usize,
+        done: bool,
+    },
+    /// 无长度也无 chunked：以连接关闭为界，永不回池。
+    Eof,
+}
+
+/// 响应体读取器：读完（Content-Length 归零或 chunked 终止块 + trailer 读完）
+/// 后把底层连接归还连接池；中途出错或提前丢弃则直接关闭连接。
+struct PooledBodyReader {
+    reader: Option<BufReader<Conn>>,
+    key: PoolKey,
+    mode: BodyMode,
+    poolable: bool,
+}
+
+impl PooledBodyReader {
+    fn finish(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            if self.poolable {
+                pool_put(self.key.clone(), reader);
+            }
         }
     }
 }
 
-impl<R: Read> Read for ChunkedReader<R> {
+impl Read for PooledBodyReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.done {
+        if out.is_empty() {
             return Ok(0);
         }
-        if self.remaining == 0 {
-            let line = read_line(&mut self.inner)?;
-            let size_str = line.split(';').next().unwrap_or("").trim();
-            let n = usize::from_str_radix(size_str, 16).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("chunk 头无效: {}", line))
-            })?;
-            if n == 0 {
-                self.done = true;
-                // 吃掉 trailer 直到空行
-                loop {
-                    let l = read_line(&mut self.inner)?;
-                    if l.is_empty() {
-                        break;
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(0);
+        };
+        let mut finish_now = false;
+        let res: io::Result<usize> = match &mut self.mode {
+            BodyMode::Length(remaining) => {
+                if *remaining == 0 {
+                    finish_now = true;
+                    Ok(0)
+                } else {
+                    let want = out.len().min(*remaining as usize);
+                    match reader.read(&mut out[..want]) {
+                        Ok(0) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "响应体截断")),
+                        Ok(n) => {
+                            *remaining -= n as u64;
+                            if *remaining == 0 {
+                                finish_now = true;
+                            }
+                            Ok(n)
+                        }
+                        Err(e) => Err(e),
                     }
                 }
-                return Ok(0);
             }
-            self.remaining = n;
+            BodyMode::Eof => match reader.read(out) {
+                Ok(0) => {
+                    self.reader = None;
+                    Ok(0)
+                }
+                other => other,
+            },
+            BodyMode::Chunked { remaining, done } => {
+                if *done {
+                    finish_now = true;
+                    Ok(0)
+                } else {
+                    if *remaining == 0 {
+                        let line = read_line(reader)?;
+                        let size_str = line.split(';').next().unwrap_or("").trim();
+                        let n = usize::from_str_radix(size_str, 16).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("chunk 头无效: {}", line),
+                            )
+                        })?;
+                        if n == 0 {
+                            loop {
+                                let l = read_line(reader)?;
+                                if l.is_empty() {
+                                    break;
+                                }
+                            }
+                            *done = true;
+                            finish_now = true;
+                        } else {
+                            *remaining = n;
+                        }
+                    }
+                    if finish_now {
+                        Ok(0)
+                    } else {
+                        let want = out.len().min(*remaining);
+                        match reader.read(&mut out[..want]) {
+                            Ok(0) => {
+                                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "chunk 截断"))
+                            }
+                            Ok(n) => {
+                                *remaining -= n;
+                                if *remaining == 0 {
+                                    read_line(reader)?;
+                                }
+                                Ok(n)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                }
+            }
+        };
+        if finish_now {
+            self.finish();
         }
-        let want = out.len().min(self.remaining);
-        let n = self.inner.read(&mut out[..want])?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "chunk 截断"));
+        if res.is_err() {
+            self.poolable = false;
+            self.reader = None;
         }
-        self.remaining -= n;
-        if self.remaining == 0 {
-            let _ = read_line(&mut self.inner)?;
-        }
-        Ok(n)
+        res
     }
 }
 
@@ -720,6 +949,61 @@ fn absolutize(base: &ParsedUrl, location: &str) -> String {
     format!("{}://{}{}{}", base.scheme, base.host, port, target)
 }
 
+/// 判断目标主机是否解析到回环/私网/链路本地等非公网地址。
+pub fn is_private_host(host: &str, port: u16) -> bool {
+    let h = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return is_non_global_ip(&ip);
+    }
+    match (h.as_str(), port).to_socket_addrs() {
+        Ok(addrs) => {
+            let list: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+            !list.is_empty() && list.iter().all(is_non_global_ip)
+        }
+        // 解析失败交给后续连接流程报错
+        Err(_) => false,
+    }
+}
+
+fn is_non_global_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+                || o[0] >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(&IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 唯一本地
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+        }
+    }
+}
+
 pub fn send(req: &Req, cache: &ResolveCache) -> Result<Response, String> {
     let mut url = req.url.clone();
     let mut method = req.method.clone();
@@ -728,6 +1012,9 @@ pub fn send(req: &Req, cache: &ResolveCache) -> Result<Response, String> {
     let mut prev_origin: Option<String> = None;
     loop {
         let parsed = parse_url(&url)?;
+        if req.block_private && is_private_host(&parsed.host, parsed.port) {
+            return Err("禁止访问内网、回环或链路本地地址".into());
+        }
         let origin = parsed.origin();
         let current = if prev_origin.as_deref().is_some_and(|p| p != origin) {
             req.without_credentials()
@@ -762,23 +1049,17 @@ pub fn send(req: &Req, cache: &ResolveCache) -> Result<Response, String> {
     }
 }
 
-fn send_once(
+/// 新建一条 TCP(+TLS) 连接并返回带缓冲的读取器与实际命中的 IP。
+fn dial(
     parsed: &ParsedUrl,
-    method: &str,
     req: &Req,
-    body: Option<&[u8]>,
-    cache: &ResolveCache,
-) -> Result<Response, String> {
-    let (ips, dns_server, dns_ms) = match req.pin_ip {
-        Some(ip) => (vec![ip], req.pin_dns.clone().unwrap_or_else(|| "pin".into()), 0u128),
-        // 未预解析到 IP（或全部 IP 都被跳过）时，用线程自己的首选 DNS 解析。
-        None => cache.resolve_pref(&parsed.host, req.dns_pref)?,
-    };
+    ips: &[IpAddr],
+) -> Result<(BufReader<Conn>, String), String> {
     let mut last_err = String::from("连接失败");
     let mut tcp: Option<TcpStream> = None;
     let mut used_ip = String::new();
     for ip in ips {
-        let addr = SocketAddr::new(ip, parsed.port);
+        let addr = SocketAddr::new(*ip, parsed.port);
         match connect_tcp(addr, req.connect_timeout, req.bind_ip, req.bind_if.as_str()) {
             Ok(s) => {
                 used_ip = ip.to_string();
@@ -793,7 +1074,7 @@ fn send_once(
     tcp.set_read_timeout(Some(req.read_timeout)).ok();
     tcp.set_write_timeout(Some(req.read_timeout)).ok();
 
-    let mut conn = Conn(if parsed.scheme == "https" {
+    let conn = Conn(if parsed.scheme == "https" {
         let cfg = tls_config();
         let server_name = match parsed.host.parse::<IpAddr>() {
             Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
@@ -806,16 +1087,91 @@ fn send_once(
     } else {
         Box::new(tcp) as Box<dyn RW>
     });
+    Ok((BufReader::with_capacity(16 * 1024, conn), used_ip))
+}
 
-    // 组装请求：默认头只在用户没有显式提供时写入，避免重复 User-Agent/Accept。
-    let host_header = if parsed.port == default_port(&parsed.scheme) {
-        parsed.host.clone()
-    } else if parsed.host.contains(':') {
-        format!("[{}]:{}", parsed.host, parsed.port)
-    } else {
-        format!("{}:{}", parsed.host, parsed.port)
+fn send_once(
+    parsed: &ParsedUrl,
+    method: &str,
+    req: &Req,
+    body: Option<&[u8]>,
+    cache: &ResolveCache,
+) -> Result<Response, String> {
+    if method.is_empty() || method.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("请求方法无效".into());
+    }
+    let (ips, dns_server, dns_ms) = match req.pin_ip {
+        Some(ip) => (
+            vec![ip],
+            req.pin_dns.clone().unwrap_or_else(|| "pin".into()),
+            0u128,
+        ),
+        // 未预解析到 IP（或全部 IP 被跳过）时，用线程自己的首选 DNS 解析。
+        None => cache.resolve_pref(&parsed.host, req.dns_pref)?,
     };
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\n", method, parsed.path, host_header);
+    let key = pool_key(parsed, req);
+    let can_reuse = req.reuse && method != "CONNECT";
+    let mut retried = false;
+    loop {
+        let pooled = if can_reuse { pool_take(&key) } else { None };
+        let was_reused = pooled.is_some();
+        let (reader, used_ip) = match pooled {
+            Some(r) => (r, "pooled".to_string()),
+            None => dial(parsed, req, &ips)?,
+        };
+        match exchange(
+            reader,
+            parsed,
+            method,
+            req,
+            body,
+            &key,
+            used_ip,
+            &dns_server,
+            dns_ms,
+            can_reuse,
+        ) {
+            Ok(resp) => return Ok(resp),
+            Err(e) => {
+                // 复用的空闲连接可能已被对端关闭：GET/HEAD 换新连接重试一次。
+                if was_reused && !retried && matches!(method, "GET" | "HEAD") {
+                    retried = true;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn exchange(
+    mut reader: BufReader<Conn>,
+    parsed: &ParsedUrl,
+    method: &str,
+    req: &Req,
+    body: Option<&[u8]>,
+    key: &PoolKey,
+    used_ip: String,
+    dns_server: &str,
+    dns_ms: u128,
+    can_reuse: bool,
+) -> Result<Response, String> {
+    // 组装请求：默认头只在用户没有显式提供时写入，避免重复 User-Agent/Accept。
+    let host_literal = if parsed.host.contains(':') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host.clone()
+    };
+    let host_header = if parsed.port == default_port(&parsed.scheme) {
+        host_literal
+    } else {
+        format!("{}:{}", host_literal, parsed.port)
+    };
+    let mut head = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        method, parsed.path, host_header
+    );
     let has_header = |name: &str| {
         req.headers
             .iter()
@@ -827,7 +1183,9 @@ fn send_once(
     if !has_header("accept") {
         head.push_str("Accept: */*\r\n");
     }
-    head.push_str("Connection: close\r\n");
+    if !req.reuse {
+        head.push_str("Connection: close\r\n");
+    }
     let user_has_auth = has_header("authorization");
     let mut written = std::collections::HashSet::new();
     for (k, v) in &req.headers {
@@ -863,38 +1221,53 @@ fn send_once(
         }
     }
     head.push_str("\r\n");
-    conn.write_all(head.as_bytes())
-        .map_err(|e| format!("发送请求失败: {}", e))?;
-    if let Some(b) = body {
-        for chunk in b.chunks(64 * 1024) {
-            conn.write_all(chunk).map_err(|e| format!("发送请求体失败: {}", e))?;
-            if let Some(cb) = &req.write_progress {
-                cb(chunk.len());
+    {
+        let w = reader.get_mut();
+        w.write_all(head.as_bytes())
+            .map_err(|e| format!("发送请求失败: {}", e))?;
+        if let Some(b) = body {
+            for chunk in b.chunks(64 * 1024) {
+                w.write_all(chunk)
+                    .map_err(|e| format!("发送请求体失败: {}", e))?;
+                if let Some(cb) = &req.write_progress {
+                    cb(chunk.len());
+                }
             }
         }
+        w.flush().map_err(|e| format!("flush 失败: {}", e))?;
     }
-    conn.flush().map_err(|e| format!("flush 失败: {}", e))?;
 
-    // 读状态行
-    let status_line = read_line(&mut conn).map_err(|e| format!("读取响应失败: {}", e))?;
-    let mut parts = status_line.split_whitespace();
-    let _http = parts.next().unwrap_or("");
-    let status: u16 = parts
-        .next()
-        .unwrap_or("0")
-        .parse()
-        .map_err(|_| format!("状态码无效: {}", status_line))?;
+    // 读状态行与响应头（跳过 1xx 中间响应）
+    let (status, headers) = loop {
+        let status_line = read_line(&mut reader).map_err(|e| format!("读取响应失败: {}", e))?;
+        let mut parts = status_line.split_whitespace();
+        let _http = parts.next().unwrap_or("");
+        let status: u16 = parts
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| format!("状态码无效: {}", status_line))?;
 
-    let mut headers = Vec::new();
-    loop {
-        let line = read_line(&mut conn).map_err(|e| format!("读取响应头失败: {}", e))?;
-        if line.is_empty() {
-            break;
+        let mut headers = Vec::new();
+        let mut header_bytes = 0usize;
+        loop {
+            let line = read_line(&mut reader).map_err(|e| format!("读取响应头失败: {}", e))?;
+            if line.is_empty() {
+                break;
+            }
+            header_bytes += line.len();
+            if header_bytes > 256 * 1024 {
+                return Err("响应头过大".into());
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+        if (100..200).contains(&status) && status != 101 {
+            continue;
         }
-    }
+        break (status, headers);
+    };
 
     let chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
@@ -903,13 +1276,51 @@ fn send_once(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok());
+    let conn_close = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.to_ascii_lowercase()
+                .split(',')
+                .any(|t| t.trim() == "close")
+    });
+    let no_body = method == "HEAD" || status == 204 || status == 304 || status == 101;
+    let poolable = can_reuse && req.reuse && !conn_close;
 
-    let reader: Box<dyn Read + Send> = if chunked && method != "HEAD" {
-        Box::new(ChunkedReader::new(conn))
+    let reader: Box<dyn Read + Send> = if no_body {
+        if poolable {
+            pool_put(key.clone(), reader);
+        }
+        Box::new(std::io::empty())
+    } else if chunked {
+        Box::new(PooledBodyReader {
+            reader: Some(reader),
+            key: key.clone(),
+            mode: BodyMode::Chunked {
+                remaining: 0,
+                done: false,
+            },
+            poolable,
+        })
     } else if let Some(n) = length {
-        Box::new(conn.take(n as u64))
+        if n == 0 {
+            if poolable {
+                pool_put(key.clone(), reader);
+            }
+            Box::new(std::io::empty())
+        } else {
+            Box::new(PooledBodyReader {
+                reader: Some(reader),
+                key: key.clone(),
+                mode: BodyMode::Length(n as u64),
+                poolable,
+            })
+        }
     } else {
-        Box::new(conn)
+        Box::new(PooledBodyReader {
+            reader: Some(reader),
+            key: key.clone(),
+            mode: BodyMode::Eof,
+            poolable: false,
+        })
     };
 
     Ok(Response {
@@ -918,11 +1329,10 @@ fn send_once(
         reader,
         ip: used_ip,
         dns_ms,
-        dns_server,
+        dns_server: dns_server.to_string(),
         final_url: String::new(),
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -989,5 +1399,95 @@ mod tests {
         assert_eq!(normalize_path("/a/./b/../c"), "/a/c");
         assert_eq!(normalize_path("/a//b/"), "/a/b/");
         assert_eq!(normalize_path("?q=1"), "/?q=1");
+    }
+
+    #[test]
+    fn parse_url_rejects_control_chars_in_path() {
+        assert!(parse_url("http://example.com/a\r\nX-Evil: 1").is_err());
+        assert!(parse_url("http://example.com/a b").is_err());
+        assert!(parse_url("http://example.com/a%20b").is_ok());
+    }
+
+    #[test]
+    fn ipv6_host_header_is_bracketed() {
+        let p = parse_url("https://[2001:db8::1]/x").unwrap();
+        assert_eq!(p.host, "2001:db8::1");
+        assert!(p.origin().contains("[2001:db8::1]") || p.origin().contains("2001:db8::1"));
+    }
+
+    #[test]
+    fn without_credentials_clears_pinned_target() {
+        let mut req = Req::new("GET", "https://a.example/x");
+        req.headers.push(("Cookie".into(), "s=1".into()));
+        req.pin_ip = Some("1.2.3.4".parse().unwrap());
+        req.pin_dns = Some("a".into());
+        let next = req.without_credentials();
+        assert!(next.headers.is_empty());
+        assert!(next.pin_ip.is_none());
+        assert!(next.pin_dns.is_none());
+    }
+
+    #[test]
+    fn private_targets_are_blocked() {
+        assert!(is_private_host("127.0.0.1", 80));
+        assert!(is_private_host("10.0.0.5", 80));
+        assert!(is_private_host("192.168.1.1", 80));
+        assert!(is_private_host("169.254.169.254", 80));
+        assert!(is_private_host("localhost", 80));
+        assert!(is_private_host("::1", 80));
+        assert!(is_private_host("fd00::1", 80));
+        assert!(!is_private_host("1.1.1.1", 443));
+        assert!(!is_private_host("8.8.8.8", 443));
+    }
+
+    #[test]
+    fn keep_alive_connection_is_reused() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                // 同一条连接上连续服务两次请求
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                            break;
+                        }
+                    }
+                    let body = b"ok";
+                    write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n").unwrap();
+                    writer.write_all(body).unwrap();
+                    writer.flush().unwrap();
+                }
+            }
+        });
+        let cache = ResolveCache::new(Vec::new(), Duration::from_secs(3));
+        let url = format!("http://{}/a", addr);
+        for _ in 0..2 {
+            let req = Req::new("GET", &url);
+            let mut resp = send(&req, &cache).unwrap();
+            let mut body = String::new();
+            resp.reader.read_to_string(&mut body).unwrap();
+            assert_eq!(body, "ok");
+        }
+        // 两次请求应复用同一条连接：服务器只 accept 一次
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        // 收尾：让服务器线程退出
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = server.join();
     }
 }

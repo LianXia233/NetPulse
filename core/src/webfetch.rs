@@ -84,6 +84,8 @@ pub fn fetch(args: &Value) -> Result<Value, String> {
         return Err(format!("不支持的请求方法: {}", method));
     }
     let mut req = Req::new(&method, &url);
+    // 页面/插件发起的请求默认禁止访问回环与内网地址（防 SSRF），显式 allowPrivate 才放行。
+    req.block_private = args["allowPrivate"].as_bool() != Some(true);
     req.read_timeout = Duration::from_millis(
         args["timeoutMs"]
             .as_u64()
@@ -200,6 +202,7 @@ mod tests {
             "method": "POST",
             "headers": {"X-Test": "1", "Content-Type": "text/plain"},
             "body": "payload",
+            "allowPrivate": true,
         }))
         .unwrap();
         let request = server.join().unwrap();
@@ -213,6 +216,14 @@ mod tests {
     }
 
     #[test]
+    fn fetch_blocks_loopback_by_default() {
+        let err = fetch(&json!({"url": "http://127.0.0.1:1/x"})).unwrap_err();
+        assert!(err.contains("内网") || err.contains("回环"), "{err}");
+        let err = fetch(&json!({"url": "http://169.254.169.254/latest/meta-data"})).unwrap_err();
+        assert!(err.contains("内网") || err.contains("回环"), "{err}");
+    }
+
+    #[test]
     fn fetch_can_return_base64_and_respect_limit() {
         let (url, _server) = serve_once(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\n\r\n\x00\x01\x02\x03",
@@ -220,6 +231,7 @@ mod tests {
         let out = fetch(&json!({
             "url": url,
             "responseType": "base64",
+            "allowPrivate": true,
         }))
         .unwrap();
         assert_eq!(out["body"], "AAECAw==");

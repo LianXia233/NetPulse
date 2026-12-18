@@ -3,9 +3,9 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc;
 use std::thread;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -20,8 +20,10 @@ pub struct Answer {
 fn encode_name(name: &str, out: &mut Vec<u8>) {
     for part in name.trim_end_matches('.').split('.') {
         let bytes = part.as_bytes();
-        out.push(bytes.len() as u8);
-        out.extend_from_slice(bytes);
+        // 单标签最长 63 字节；超长名字按 RFC 1035 截断，避免长度字节回绕。
+        let n = bytes.len().min(63);
+        out.push(n as u8);
+        out.extend_from_slice(&bytes[..n]);
     }
     out.push(0);
 }
@@ -120,7 +122,11 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Result<usize, String> {
     }
 }
 
-fn parse_response(buf: &[u8], want: u16, expect_id: Option<u16>) -> Result<(Vec<IpAddr>, u16, bool), String> {
+fn parse_response(
+    buf: &[u8],
+    want: u16,
+    expect_id: Option<u16>,
+) -> Result<(Vec<IpAddr>, u16, bool), String> {
     if buf.len() < 12 {
         return Err("DNS 响应过短".into());
     }
@@ -155,7 +161,10 @@ fn parse_response(buf: &[u8], want: u16, expect_id: Option<u16>) -> Result<(Vec<
             match (rtype, rdlen) {
                 (1, 4) => {
                     let ip = IpAddr::V4(std::net::Ipv4Addr::new(
-                        buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3],
+                        buf[pos],
+                        buf[pos + 1],
+                        buf[pos + 2],
+                        buf[pos + 3],
                     ));
                     ips.push(ip);
                 }
@@ -219,7 +228,7 @@ fn query_dot(host: &str, server: &str, qtype: u16, timeout: Duration) -> Result<
         return Err(format!("DoT 域名无地址: {}", name));
     }
     let start = Instant::now();
-    let id = (start.elapsed().as_nanos() as u16) ^ 0x6B6B;
+    let id = crate::rand_u64() as u16;
     let pkt = build_query(host, qtype, id);
     let mut last = String::from("DoT 连接失败");
     for ip in addrs {
@@ -270,15 +279,18 @@ fn query_doh(host: &str, server: &str, qtype: u16, timeout: Duration) -> Result<
         server.to_string()
     };
     let start = Instant::now();
-    let id = (start.elapsed().as_nanos() as u16) ^ 0x7C7C;
+    let id = crate::rand_u64() as u16;
     let pkt = build_query(host, qtype, id);
     let mut req = crate::http::Req::new("POST", &url);
     req.read_timeout = timeout;
     req.connect_timeout = timeout;
     req.max_redirects = 2;
-    req.headers.push(("Content-Type".into(), "application/dns-message".into()));
-    req.headers.push(("Accept".into(), "application/dns-message".into()));
-    req.headers.push(("Accept-Encoding".into(), "identity".into()));
+    req.headers
+        .push(("Content-Type".into(), "application/dns-message".into()));
+    req.headers
+        .push(("Accept".into(), "application/dns-message".into()));
+    req.headers
+        .push(("Accept-Encoding".into(), "identity".into()));
     req.body = Some(std::sync::Arc::new(pkt));
     let cache = crate::http::ResolveCache::new(Vec::new(), timeout);
     let resp = crate::http::send(&req, &cache)?;
@@ -303,11 +315,11 @@ fn query_doh(host: &str, server: &str, qtype: u16, timeout: Duration) -> Result<
 fn query_tcp(host: &str, server: &str, qtype: u16, timeout: Duration) -> Result<Answer, String> {
     let (ip, port) = parse_server(server)?;
     let start = Instant::now();
-    let mut stream =
-        TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).map_err(|e| e.to_string())?;
+    let mut stream = TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout)
+        .map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
-    let id = (start.elapsed().as_nanos() as u16) ^ 0x5A5A;
+    let id = crate::rand_u64() as u16;
     let pkt = build_query(host, qtype, id);
     // RFC 1035：TCP DNS 报文前必须有 2 字节长度前缀。
     stream
@@ -351,7 +363,7 @@ pub fn query(host: &str, server: &str, qtype: u16, timeout: Duration) -> Result<
     sock.set_read_timeout(Some(timeout)).ok();
     sock.set_write_timeout(Some(timeout)).ok();
     let start = Instant::now();
-    let id = (start.elapsed().as_nanos() as u16) ^ 0x1234;
+    let id = crate::rand_u64() as u16;
     let pkt = build_query(host, qtype, id);
     sock.send_to(&pkt, SocketAddr::new(ip, port))
         .map_err(|e| format!("DNS send: {}", e))?;
@@ -525,7 +537,11 @@ pub fn resolve_with_servers(
         }
     }
     if ips.is_empty() {
-        return Err(format!("{} 台 DNS 均无匹配记录 (rcode={})", servers.len(), rcode));
+        return Err(format!(
+            "{} 台 DNS 均无匹配记录 (rcode={})",
+            servers.len(),
+            rcode
+        ));
     }
     Ok(Answer {
         ips,

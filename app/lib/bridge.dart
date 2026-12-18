@@ -52,31 +52,28 @@ class Core {
       _dealloc!(ptr);
     }
     try {
-      final text = _readCString(respPtr);
+      final text = _readFrame(respPtr);
       return jsonDecode(text) as Map<String, dynamic>;
     } finally {
       _free!(respPtr);
     }
   }
 
-  String _readCString(ffi.Pointer<ffi.Uint8> p) {
+  /// 读取 Rust 返回的 `[u32 LE 长度][UTF-8 字节]` 缓冲区。
+  /// 不再靠逐字节扫描 NUL，也就不再受 8MB 上限影响，大响应不会截断。
+  String _readFrame(ffi.Pointer<ffi.Uint8> p) {
     final bytes = p.cast<ffi.Uint8>();
-    var len = 0;
-    while (len < 8 * 1024 * 1024 && bytes[len] != 0) {
-      len++;
-    }
-    final data = Uint8List(len);
-    for (var i = 0; i < len; i++) {
-      data[i] = bytes[i];
-    }
-    return utf8.decode(data, allowMalformed: true);
+    final len = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24);
+    if (len <= 0) return '';
+    final view = bytes.asTypedList(4 + len);
+    return utf8.decode(Uint8List.sublistView(view, 4, 4 + len), allowMalformed: true);
   }
 
   String version() {
     init();
     final p = _version!();
     try {
-      return _readCString(p);
+      return _readFrame(p);
     } finally {
       _free!(p);
     }
@@ -147,7 +144,9 @@ class CoreTask extends ChangeNotifier {
   bool get stopping => status == 'cancelling';
 
   void _startPolling() {
-    _timer = Timer.periodic(const Duration(milliseconds: 110), (_) => _poll());
+    // 下载任务进度每 500ms 才产生一条，200ms 轮询足够；测速/诊断保持 110ms。
+    final interval = kind == 'download' ? 200 : 110;
+    _timer = Timer.periodic(Duration(milliseconds: interval), (_) => _poll());
   }
 
   void _poll() {
@@ -170,6 +169,10 @@ class CoreTask extends ChangeNotifier {
       if (e['type'] == 'error' && e['message'] is String) {
         error ??= e['message'] as String;
       }
+    }
+    // 长任务只保留最近的事件，避免界面层长期持有几万条进度对象。
+    if (events.length > 600) {
+      events.removeRange(0, events.length - 400);
     }
     final nextStatus = data['status']?.toString() ?? status;
     final s = data['summary'];

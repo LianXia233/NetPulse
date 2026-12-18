@@ -45,7 +45,8 @@ pub fn start_dns(args: Value) -> Result<Value, String> {
         let timeout = Duration::from_millis(p.timeout_ms.clamp(500, 20000));
         let servers = dns::dedupe_servers(&p.servers);
         task.emit(json!({"type": "start", "host": host, "servers": servers}));
-        let mut all = Vec::new();
+        // 所有 (服务器, 记录类型) 并行查询：总耗时从 N×timeout 降到约 1×timeout。
+        let mut jobs: Vec<(String, &'static str, u16)> = Vec::new();
         for server in &servers {
             for (label, qtype) in [("A", 1u16), ("AAAA", 28u16)] {
                 if p.qtype == "A" && qtype == 28 {
@@ -54,18 +55,35 @@ pub fn start_dns(args: Value) -> Result<Value, String> {
                 if p.qtype == "AAAA" && qtype == 1 {
                     continue;
                 }
-                match dns::query(&host, server, qtype, timeout) {
-                    Ok(a) => {
-                        let ips: Vec<String> = a.ips.iter().map(|ip| ip.to_string()).collect();
-                        task.emit(json!({
-                            "type": "result", "server": server, "record": label,
-                            "ips": ips, "ms": a.elapsed_ms, "rcode": a.rcode, "truncated": a.truncated,
-                        }));
-                        all.push(json!({"server": server, "record": label, "ips": ips, "ms": a.elapsed_ms, "truncated": a.truncated}));
-                    }
-                    Err(e) => {
-                        task.emit(json!({"type": "error", "server": server, "record": label, "message": e}));
-                    }
+                jobs.push((server.clone(), label, qtype));
+            }
+        }
+        let mut handles = Vec::new();
+        for (server, label, qtype) in jobs {
+            let host = host.clone();
+            handles.push(thread::spawn(move || {
+                let res = dns::query(&host, &server, qtype, timeout);
+                (server, label, res)
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            let Ok((server, label, res)) = h.join() else {
+                continue;
+            };
+            match res {
+                Ok(a) => {
+                    let ips: Vec<String> = a.ips.iter().map(|ip| ip.to_string()).collect();
+                    task.emit(json!({
+                        "type": "result", "server": server, "record": label,
+                        "ips": ips, "ms": a.elapsed_ms, "rcode": a.rcode, "truncated": a.truncated,
+                    }));
+                    all.push(json!({"server": server, "record": label, "ips": ips, "ms": a.elapsed_ms, "truncated": a.truncated}));
+                }
+                Err(e) => {
+                    task.emit(
+                        json!({"type": "error", "server": server, "record": label, "message": e}),
+                    );
                 }
             }
         }
@@ -122,7 +140,8 @@ pub fn start_ping(args: Value) -> Result<Value, String> {
                 return;
             }
         };
-        let ip = ips[0];
+        // 双栈域名优先 IPv4，避免首条是 AAAA 而本机 IPv6 不可达时整轮失败。
+        let ip = *ips.iter().find(|ip| ip.is_ipv4()).unwrap_or(&ips[0]);
         task.emit(json!({"type": "resolve", "ip": ip.to_string(), "dns_server": dns_server, "dns_ms": dns_ms}));
         let total = if p.count == 0 { 100000 } else { p.count };
         let mut seq = 0u32;
@@ -211,10 +230,7 @@ impl Default for NatParams {
 
 fn stun_query(sock: &UdpSocket, dest: SocketAddr, timeout: Duration) -> Result<SocketAddr, String> {
     let mut txid = [0u8; 12];
-    let seed = Instant::now().elapsed().as_nanos() as u64;
-    for (i, b) in txid.iter_mut().enumerate() {
-        *b = ((seed >> (i % 8 * 8)) & 0xFF) as u8 ^ (i as u8 * 31);
-    }
+    crate::rand_bytes(&mut txid);
     let mut req = [0u8; 20];
     req[0] = 0x00;
     req[1] = 0x01;
@@ -224,9 +240,14 @@ fn stun_query(sock: &UdpSocket, dest: SocketAddr, timeout: Duration) -> Result<S
     sock.set_read_timeout(Some(timeout)).ok();
     let start = Instant::now();
     loop {
+        let remain = timeout.saturating_sub(start.elapsed());
+        if remain.is_zero() {
+            return Err("STUN 超时".into());
+        }
+        sock.set_read_timeout(Some(remain)).ok();
         let mut buf = [0u8; 512];
-        let (n, _) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
-        if n < 20 {
+        let (n, from) = sock.recv_from(&mut buf).map_err(|e| e.to_string())?;
+        if from.ip() != dest.ip() || n < 20 {
             continue;
         }
         if buf[4..8] != [0x21, 0x12, 0xA4, 0x42] || buf[8..20] != txid {
@@ -274,7 +295,8 @@ fn stun_query(sock: &UdpSocket, dest: SocketAddr, timeout: Duration) -> Result<S
                 let _ = start;
                 return Ok(SocketAddr::new(ip, port));
             }
-            pos += 4 + alen;
+            // STUN 属性按 4 字节对齐填充
+            pos += 4 + ((alen + 3) & !3);
         }
     }
 }

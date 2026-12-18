@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -151,7 +151,9 @@ struct TargetLease {
 }
 impl TargetLease {
     fn take(key: &str) -> Self {
-        Self { key: key.to_string() }
+        Self {
+            key: key.to_string(),
+        }
     }
 }
 impl Drop for TargetLease {
@@ -277,7 +279,11 @@ fn validate_coverage(bounds: &[(u64, u64)], size: u64) -> Result<(), String> {
         return Err(format!("首段起点为 {}，应为 0", sorted[0].0));
     }
     if sorted[sorted.len() - 1].1 != size - 1 {
-        return Err(format!("末段终点为 {}，应为 {}", sorted[sorted.len() - 1].1, size - 1));
+        return Err(format!(
+            "末段终点为 {}，应为 {}",
+            sorted[sorted.len() - 1].1,
+            size - 1
+        ));
     }
     for w in sorted.windows(2) {
         if w[0].1.checked_add(1) != Some(w[1].0) {
@@ -301,7 +307,8 @@ pub fn resolve_resource_links(args: &Value) -> Result<Value, String> {
     let mut req = Req::new("GET", url);
     req.read_timeout = Duration::from_secs(12);
     req.connect_timeout = Duration::from_secs(6);
-    req.headers.push(("Accept".into(), "application/json".into()));
+    req.headers
+        .push(("Accept".into(), "application/json".into()));
     if let Some(o) = args["headers"].as_object() {
         for (k, v) in o {
             if let Some(v) = v.as_str() {
@@ -317,17 +324,34 @@ pub fn resolve_resource_links(args: &Value) -> Result<Value, String> {
         return Err(format!("资源接口 HTTP {}", resp.status));
     }
     let mut body = String::new();
-    resp.reader.take(16 * 1024 * 1024).read_to_string(&mut body).map_err(|e| e.to_string())?;
+    resp.reader
+        .take(16 * 1024 * 1024)
+        .read_to_string(&mut body)
+        .map_err(|e| e.to_string())?;
     let root: Value = serde_json::from_str(body.trim()).map_err(|e| format!("不是 JSON: {}", e))?;
     let mut out: Vec<Value> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    fn walk(v: &Value, out: &mut Vec<Value>, seen: &mut std::collections::HashSet<String>, name_hint: &str, size_hint: Option<u64>) {
+    fn walk(
+        v: &Value,
+        out: &mut Vec<Value>,
+        seen: &mut std::collections::HashSet<String>,
+        name_hint: &str,
+        size_hint: Option<u64>,
+    ) {
         match v {
             Value::Object(map) => {
-                let name = map.get("name").and_then(|x| x.as_str()).filter(|x| !x.is_empty()).unwrap_or(name_hint);
-                let size = map.get("size").and_then(|x| {
-                    x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()))
-                }).or(size_hint);
+                let name = map
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .filter(|x| !x.is_empty())
+                    .unwrap_or(name_hint);
+                let size = map
+                    .get("size")
+                    .and_then(|x| {
+                        x.as_u64()
+                            .or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()))
+                    })
+                    .or(size_hint);
                 for (k, val) in map {
                     let lk = k.to_ascii_lowercase();
                     if let Some(u) = val.as_str() {
@@ -342,7 +366,14 @@ pub fn resolve_resource_links(args: &Value) -> Result<Value, String> {
                             if is_download && seen.insert(u.to_string()) {
                                 let mut n = name.to_string();
                                 if n.is_empty() {
-                                    n = u.split('?').next().unwrap_or(u).rsplit('/').next().unwrap_or("download.bin").to_string();
+                                    n = u
+                                        .split('?')
+                                        .next()
+                                        .unwrap_or(u)
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or("download.bin")
+                                        .to_string();
                                 }
                                 out.push(json!({
                                     "url": u,
@@ -358,7 +389,9 @@ pub fn resolve_resource_links(args: &Value) -> Result<Value, String> {
                 }
             }
             Value::Array(a) => {
-                for item in a { walk(item, out, seen, name_hint, size_hint); }
+                for item in a {
+                    walk(item, out, seen, name_hint, size_hint);
+                }
             }
             _ => {}
         }
@@ -386,10 +419,7 @@ pub fn add(args: Value) -> Result<Value, String> {
     if parsed.host.is_empty() {
         return Err("下载地址缺少主机".into());
     }
-    let dir = args["dir"]
-        .as_str()
-        .ok_or("缺少保存目录")?
-        .to_string();
+    let dir = args["dir"].as_str().ok_or("缺少保存目录")?.to_string();
     let mut name = args["name"]
         .as_str()
         .map(sanitize)
@@ -444,7 +474,11 @@ pub fn add(args: Value) -> Result<Value, String> {
     let dns_mode = args["dns_mode"].as_str().unwrap_or("all").to_string();
     let dns_servers: Vec<String> = args["dns_servers"]
         .as_array()
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_else(|| vec!["223.5.5.5".into(), "119.29.29.29".into()]);
     let dir_path = PathBuf::from(&dir);
     fs::create_dir_all(&dir_path).map_err(|e| format!("无法创建目录: {}", e))?;
@@ -499,7 +533,20 @@ pub fn add(args: Value) -> Result<Value, String> {
 
     let st = state.clone();
     spawn_task(task, move |tk| {
-        run(st, tk, connections, dns_servers, mirrors, headers, retries, block_kb, bind_ip, bind_if, ip_mode, dns_mode)
+        run(
+            st,
+            tk,
+            connections,
+            dns_servers,
+            mirrors,
+            headers,
+            retries,
+            block_kb,
+            bind_ip,
+            bind_if,
+            ip_mode,
+            dns_mode,
+        )
     });
     Ok(json!({"task_id": task_id, "id": id, "name": name}))
 }
@@ -644,16 +691,7 @@ fn run(
     let is_dash = is_dash_url(&state.url);
     if is_hls || is_dash {
         return run_manifest(
-            state,
-            task,
-            cache,
-            headers,
-            bind_ip,
-            bind_if,
-            is_hls,
-            data_path,
-            meta_path,
-            final_path,
+            state, task, cache, headers, bind_ip, bind_if, is_hls, data_path, meta_path, final_path,
         );
     }
 
@@ -661,36 +699,40 @@ fn run(
     let mut size = 0u64;
     let mut supports_range = false;
     let mut head_err = String::new();
-    let all_urls: Vec<String> = std::iter::once(state.url.clone()).chain(mirrors.iter().cloned()).collect();
+    let all_urls: Vec<String> = std::iter::once(state.url.clone())
+        .chain(mirrors.iter().cloned())
+        .collect();
     let mut probe_url = state.url.clone();
     for u in &all_urls {
         let mut head = build_req("HEAD", u, &headers);
         head.bind_ip = bind_ip;
         head.bind_if = bind_if.clone();
         match send(&head, &cache) {
-        Ok(r) => {
-            if r.status == 200 { probe_url = u.clone(); }
-            if r.status == 200 {
-                size = r
-                    .header("content-length")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                supports_range = r
-                    .header("accept-ranges")
-                    .map(|v| v.to_ascii_lowercase().contains("bytes"))
-                    .unwrap_or(false);
-                if let Some(v) = r.header("etag") {
-                    *state.etag.lock().unwrap() = Some(v.to_string());
+            Ok(r) => {
+                if r.status == 200 {
+                    probe_url = u.clone();
                 }
-                if let Some(v) = r.header("last-modified") {
-                    *state.last_modified.lock().unwrap() = Some(v.to_string());
+                if r.status == 200 {
+                    size = r
+                        .header("content-length")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    supports_range = r
+                        .header("accept-ranges")
+                        .map(|v| v.to_ascii_lowercase().contains("bytes"))
+                        .unwrap_or(false);
+                    if let Some(v) = r.header("etag") {
+                        *state.etag.lock().unwrap() = Some(v.to_string());
+                    }
+                    if let Some(v) = r.header("last-modified") {
+                        *state.last_modified.lock().unwrap() = Some(v.to_string());
+                    }
+                    break;
+                } else {
+                    head_err = format!("HEAD HTTP {}", r.status);
                 }
-                break;
-            } else {
-                head_err = format!("HEAD HTTP {}", r.status);
             }
-        }
-        Err(e) => head_err = e,
+            Err(e) => head_err = e,
         }
     }
     if size == 0 || !supports_range {
@@ -798,10 +840,7 @@ fn run(
             if let Ok(meta) = serde_json::from_str::<Value>(&text) {
                 let same_url = meta["url"].as_str() == Some(state.url.as_str());
                 let same_size = meta["size"].as_u64() == Some(size);
-                let etag_ok = match (
-                    meta["etag"].as_str(),
-                    state.etag.lock().unwrap().as_deref(),
-                ) {
+                let etag_ok = match (meta["etag"].as_str(), state.etag.lock().unwrap().as_deref()) {
                     (Some(old), Some(new)) => old == new,
                     _ => true,
                 };
@@ -820,8 +859,7 @@ fn run(
                             })
                             .collect();
                         restored.sort_by_key(|c| c.0);
-                        let bounds: Vec<(u64, u64)> =
-                            restored.iter().map(|c| (c.0, c.1)).collect();
+                        let bounds: Vec<(u64, u64)> = restored.iter().map(|c| (c.0, c.1)).collect();
                         if validate_coverage(&bounds, size).is_ok() {
                             chunks = restored;
                         }
@@ -881,9 +919,8 @@ fn run(
     let retry_queue: Arc<Mutex<VecDeque<usize>>> = Arc::new(Mutex::new(VecDeque::new()));
     let retry_attempts: Arc<Mutex<HashMap<usize, u32>>> = Arc::new(Mutex::new(HashMap::new()));
     let cancel = task.cancel.clone();
-    let chunks_meta: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(
-        chunks.iter().map(|c| (c.0, c.1)).collect(),
-    ));
+    let chunks_meta: Arc<Mutex<Vec<(u64, u64)>>> =
+        Arc::new(Mutex::new(chunks.iter().map(|c| (c.0, c.1)).collect()));
     // 每个分段的上界可以在运行时下调，用于把慢段对半拆开交给空闲连接。
     let limits: Arc<Mutex<Vec<Arc<AtomicU64>>>> = Arc::new(Mutex::new(
         chunks
@@ -894,10 +931,14 @@ fn run(
 
     let headers = Arc::new(headers.clone());
     let bind_if = Arc::new(bind_if);
-    let wstats: Vec<Arc<WorkerStat>> = (0..connections).map(|w| Arc::new(WorkerStat::new(w))).collect();
+    let wstats: Vec<Arc<WorkerStat>> = (0..connections)
+        .map(|w| Arc::new(WorkerStat::new(w)))
+        .collect();
     *state.workers.lock().unwrap() = wstats.clone();
     // 连接数按需爬升：先 2 条探路，服务器持续供流时再逐步加码。
     let ramp = Arc::new(AtomicUsize::new(connections.clamp(1, 2)));
+    // 分段拆分与工作线程落盘互斥：避免拆分瞬间旧线程把数据写过新边界。
+    let split_guard = Arc::new(Mutex::new(()));
     let mut handles = Vec::new();
     for (w, stat) in wstats.iter().enumerate().take(connections) {
         let state = state.clone();
@@ -917,6 +958,8 @@ fn run(
         let bind_if = bind_if.clone();
         let ramp = ramp.clone();
         let dns_used = dns_used.clone();
+        let split_guard = split_guard.clone();
+        let mut chunk_buf = vec![0u8; 256 * 1024];
         handles.push(thread::spawn(move || loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -995,6 +1038,8 @@ fn run(
                     bind_ip,
                     bind_if.as_str(),
                     &state.conn_cap,
+                    &mut chunk_buf,
+                    &split_guard,
                 );
                 match r {
                     Err(e) if extra < 3 && !cancel.load(Ordering::Relaxed) => {
@@ -1105,7 +1150,8 @@ fn run(
             let b = w.bytes.load(Ordering::Relaxed);
             let prev = w.last_bytes.swap(b, Ordering::Relaxed);
             let wmbps = ((b.saturating_sub(prev)) as f64 * 8.0 / 1_000_000.0) / dt;
-            w.speed_kbps.store((wmbps * 100.0) as u64, Ordering::Relaxed);
+            w.speed_kbps
+                .store((wmbps * 100.0) as u64, Ordering::Relaxed);
         }
 
         // 运行时慢段接管：某段持续 1.2s 没有前进且仍有足够剩余时，
@@ -1114,6 +1160,7 @@ fn run(
             let mut meta = chunks_meta.lock().unwrap();
             let mut done_vec = chunk_done.lock().unwrap();
             let mut limit_vec = limits.lock().unwrap();
+            let _sg = split_guard.lock().unwrap();
             let scan_len = meta.len();
             let now = Instant::now();
             let claimed = queue.load(Ordering::Relaxed);
@@ -1153,10 +1200,13 @@ fn run(
             }
             // 空闲连接抢速：当已有分段全部被认领、但仍存在空闲 Worker 时，
             // 直接选剩余量最大的在传分段对半拆开，不等待它“卡住”。
-            let idle = wstats.iter().filter(|w| {
-                let st = w.state.lock().unwrap();
-                *st != "下载中" && *st != "失败"
-            }).count();
+            let idle = wstats
+                .iter()
+                .filter(|w| {
+                    let st = w.state.lock().unwrap();
+                    *st != "下载中" && *st != "失败"
+                })
+                .count();
             if supports_range
                 && idle > 0
                 && claimed >= scan_len
@@ -1207,8 +1257,7 @@ fn run(
             .collect();
         // 详情页快照在 supervisor 里算一次，detail 调用只读 160 个聚合值。
         // 避免详情页轮询时反复遍历几万个 Atomic 并和下载线程抢锁。
-        *state.cells.lock().unwrap() =
-            build_display_cells(&meta_snapshot, &done_counts, 160);
+        *state.cells.lock().unwrap() = build_display_cells(&meta_snapshot, &done_counts, 160);
         task.emit(json!({
             "type": "progress", "done": done, "size": size,
             "mbps": (mbps * 100.0).round() / 100.0,
@@ -1292,7 +1341,10 @@ fn run(
         return;
     }
     let msg = if !all_complete || !coverage_ok {
-        format!("下载完整性校验失败（{}/{} 字节），已保留分块，可继续断点续传", done, size)
+        format!(
+            "下载完整性校验失败（{}/{} 字节），已保留分块，可继续断点续传",
+            done, size
+        )
     } else {
         "下载未完成：连接中断".to_string()
     };
@@ -1304,16 +1356,29 @@ fn run(
     );
 }
 
-
 fn is_hls_url(url: &str) -> bool {
     parse_url(url)
-        .map(|p| p.path.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".m3u8"))
+        .map(|p| {
+            p.path
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".m3u8")
+        })
         .unwrap_or(false)
 }
 
 fn is_dash_url(url: &str) -> bool {
     parse_url(url)
-        .map(|p| p.path.split('?').next().unwrap_or("").to_ascii_lowercase().ends_with(".mpd"))
+        .map(|p| {
+            p.path
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .ends_with(".mpd")
+        })
         .unwrap_or(false)
 }
 
@@ -1340,8 +1405,15 @@ fn resolve_url(base: &str, rel: &str) -> String {
         return format!("{}://{}{}", scheme, authority, rel);
     }
     let dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
-    format!("{}/{}", dir.trim_end_matches('/'), rel.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        dir.trim_end_matches('/'),
+        rel.trim_start_matches('/')
+    )
 }
+
+/// 单次流媒体请求（分片/清单/密钥）的最大字节数。
+const PART_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 fn fetch_bytes(
     url: &str,
@@ -1350,15 +1422,31 @@ fn fetch_bytes(
     bind_ip: Option<IpAddr>,
     bind_if: &str,
     range: Option<(u64, u64)>,
+    cred_origin: &str,
 ) -> Result<Vec<u8>, String> {
     let mut req = build_req("GET", url, headers);
+    // 清单里的分片 / 密钥常指向第三方 CDN：跨域请求不携带用户的 Cookie / Authorization。
+    let same_origin = !cred_origin.is_empty()
+        && parse_url(url)
+            .map(|p| p.origin() == cred_origin)
+            .unwrap_or(false);
+    if !same_origin {
+        req.headers.retain(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "cookie" | "authorization" | "proxy-authorization"
+            )
+        });
+    }
     req.bind_ip = bind_ip;
     req.bind_if = bind_if.to_string();
     req.read_timeout = Duration::from_secs(30);
     req.connect_timeout = Duration::from_secs(8);
-    req.headers.push(("Accept-Encoding".into(), "identity".into()));
+    req.headers
+        .push(("Accept-Encoding".into(), "identity".into()));
     if let Some((s, e)) = range {
-        req.headers.push(("Range".into(), format!("bytes={}-{}", s, e)));
+        req.headers
+            .push(("Range".into(), format!("bytes={}-{}", s, e)));
     }
     let r = send(&req, cache)?;
     if r.status != 200 && r.status != 206 {
@@ -1366,7 +1454,7 @@ fn fetch_bytes(
     }
     let mut out = Vec::new();
     r.reader
-        .take(512 * 1024 * 1024)
+        .take(PART_MAX_BYTES)
         .read_to_end(&mut out)
         .map_err(|e| e.to_string())?;
     Ok(out)
@@ -1378,8 +1466,9 @@ fn fetch_text(
     headers: &[(String, String)],
     bind_ip: Option<IpAddr>,
     bind_if: &str,
+    cred_origin: &str,
 ) -> Result<String, String> {
-    let b = fetch_bytes(url, cache, headers, bind_ip, bind_if, None)?;
+    let b = fetch_bytes(url, cache, headers, bind_ip, bind_if, None, cred_origin)?;
     String::from_utf8(b).map_err(|_| "清单不是 UTF-8 文本".to_string())
 }
 
@@ -1406,7 +1495,10 @@ fn hls_attrs(s: &str) -> std::collections::HashMap<String, String> {
     }
     for p in parts {
         if let Some((k, v)) = p.split_once('=') {
-            out.insert(k.trim().to_ascii_uppercase(), v.trim().trim_matches('"').to_string());
+            out.insert(
+                k.trim().to_ascii_uppercase(),
+                v.trim().trim_matches('"').to_string(),
+            );
         }
     }
     out
@@ -1430,6 +1522,7 @@ fn seq_iv(seq: u64) -> [u8; 16] {
     iv
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hls_parts(
     playlist: &str,
     base: &str,
@@ -1437,13 +1530,18 @@ fn hls_parts(
     headers: &[(String, String)],
     bind_ip: Option<IpAddr>,
     bind_if: &str,
+    cred_origin: &str,
     depth: u8,
 ) -> Result<Vec<StreamPart>, String> {
     if depth > 4 {
         return Err("HLS 主清单嵌套过深".into());
     }
-    let text = fetch_text(playlist, cache, headers, bind_ip, bind_if)?;
-    let mut lines = text.lines().map(|s| s.trim()).filter(|s| !s.is_empty()).peekable();
+    let text = fetch_text(playlist, cache, headers, bind_ip, bind_if, cred_origin)?;
+    let mut lines = text
+        .lines()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .peekable();
     // 主清单：选择带宽最高的子清单。
     if lines.any(|l| l.starts_with("#EXT-X-STREAM-INF")) {
         let mut best: Option<(u64, String)> = None;
@@ -1452,7 +1550,10 @@ fn hls_parts(
         while i < ls.len() {
             if ls[i].starts_with("#EXT-X-STREAM-INF") {
                 let attrs = hls_attrs(ls[i].split_once(':').map(|(_, v)| v).unwrap_or(""));
-                let bw = attrs.get("BANDWIDTH").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let bw = attrs
+                    .get("BANDWIDTH")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
                 if i + 1 < ls.len() && !ls[i + 1].starts_with('#') {
                     let u = resolve_url(playlist, ls[i + 1]);
                     if best.as_ref().map(|(b, _)| bw > *b).unwrap_or(true) {
@@ -1463,7 +1564,16 @@ fn hls_parts(
             i += 1;
         }
         let child = best.map(|(_, u)| u).ok_or("HLS 主清单没有子清单")?;
-        return hls_parts(&child, &child, cache, headers, bind_ip, bind_if, depth + 1);
+        return hls_parts(
+            &child,
+            &child,
+            cache,
+            headers,
+            bind_ip,
+            bind_if,
+            cred_origin,
+            depth + 1,
+        );
     }
     let mut seq = 0u64;
     let mut key_uri: Option<String> = None;
@@ -1488,7 +1598,7 @@ fn hls_parts(
                 let abs = resolve_url(playlist, &uri);
                 key_iv = attrs.get("IV").and_then(|v| hex16(v));
                 if key_bytes.is_none() || key_uri.as_deref() != Some(abs.as_str()) {
-                    let k = fetch_bytes(&abs, cache, headers, bind_ip, bind_if, None)?;
+                    let k = fetch_bytes(&abs, cache, headers, bind_ip, bind_if, None, cred_origin)?;
                     if k.len() != 16 {
                         return Err(format!("HLS AES key 长度异常: {}", k.len()));
                     }
@@ -1504,7 +1614,9 @@ fn hls_parts(
                 map_part = Some(StreamPart {
                     url: resolve_url(base, uri),
                     range: None,
-                    key: key_bytes.clone().map(|k| (k, key_iv.unwrap_or(seq_iv(seq)))),
+                    key: key_bytes
+                        .clone()
+                        .map(|k| (k, key_iv.unwrap_or(seq_iv(seq)))),
                 });
             }
         } else if let Some(v) = line.strip_prefix("#EXT-X-BYTERANGE:") {
@@ -1519,7 +1631,9 @@ fn hls_parts(
             }
         } else if !line.starts_with('#') {
             let url = resolve_url(base, line);
-            let key = key_bytes.clone().map(|k| (k, key_iv.unwrap_or(seq_iv(seq))));
+            let key = key_bytes
+                .clone()
+                .map(|k| (k, key_iv.unwrap_or(seq_iv(seq))));
             let range = pending_range.take();
             last_range_end = range.map(|(_, e)| e);
             parts.push(StreamPart { url, range, key });
@@ -1562,7 +1676,11 @@ fn iso_duration_secs(s: &str) -> Option<f64> {
             };
         }
     }
-    if total > 0.0 { Some(total) } else { None }
+    if total > 0.0 {
+        Some(total)
+    } else {
+        None
+    }
 }
 
 fn number_width_re() -> &'static regex::Regex {
@@ -1570,21 +1688,26 @@ fn number_width_re() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"\$Number%0(\d+)d\$").unwrap())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dash_parts(
     mpd_url: &str,
     cache: &ResolveCache,
     headers: &[(String, String)],
     bind_ip: Option<IpAddr>,
     bind_if: &str,
+    cred_origin: &str,
 ) -> Result<Vec<StreamPart>, String> {
-    let text = fetch_text(mpd_url, cache, headers, bind_ip, bind_if)?;
+    let text = fetch_text(mpd_url, cache, headers, bind_ip, bind_if, cred_origin)?;
     // 选码率最高的 Representation，并记录它在 MPD 中的位置，
     // 以便同时读取 Representation / AdaptationSet 两级继承的属性。
     let mut best: Option<(u64, usize, usize)> = None;
     if let Ok(re) = regex::Regex::new(r#"<Representation\b[^>]*>"#) {
         for m in re.find_iter(&text) {
             let attrs = xml_attrs(m.as_str());
-            let bw = attrs.get("bandwidth").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let bw = attrs
+                .get("bandwidth")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
             let start = m.start();
             let end = text[m.end()..]
                 .find("</Representation>")
@@ -1621,9 +1744,10 @@ fn dash_parts(
 
     let mut parts = Vec::new();
     let find_tag = |block: &str, pattern: &str| -> Option<String> {
-        regex::Regex::new(pattern)
-            .ok()
-            .and_then(|re| re.captures(block).map(|c| c.get(0).unwrap().as_str().to_string()))
+        regex::Regex::new(pattern).ok().and_then(|re| {
+            re.captures(block)
+                .map(|c| c.get(0).unwrap().as_str().to_string())
+        })
     };
     // 初始化段：Representation > AdaptationSet > 整个 MPD。
     let init_tag = find_tag(rep_block, r#"<Initialization\b[^>]*>"#)
@@ -1633,7 +1757,11 @@ fn dash_parts(
         let attrs = xml_attrs(tag);
         if let Some(u) = attrs.get("sourceurl") {
             let range = attrs.get("range").and_then(|v| parse_byte_range(v));
-            parts.push(StreamPart { url: resolve_url(&base_url, u), range, key: None });
+            parts.push(StreamPart {
+                url: resolve_url(&base_url, u),
+                range,
+                key: None,
+            });
         }
     }
     // SegmentList：支持 mediaRange。
@@ -1667,9 +1795,18 @@ fn dash_parts(
             if media.contains("$Time$") {
                 return Err("DASH $Time$ 模板暂不支持".into());
             }
-            let start_number = attrs.get("startnumber").and_then(|v| v.parse::<u64>().ok()).unwrap_or(1);
-            let timescale = attrs.get("timescale").and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
-            let seg_dur = attrs.get("duration").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            let start_number = attrs
+                .get("startnumber")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(1);
+            let timescale = attrs
+                .get("timescale")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(1.0);
+            let seg_dur = attrs
+                .get("duration")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0);
             let total_secs = regex::Regex::new(r#"mediaPresentationDuration="([^"]+)""#)
                 .ok()
                 .and_then(|re| re.captures(&text).map(|c| c[1].to_string()))
@@ -1682,14 +1819,19 @@ fn dash_parts(
             };
             let rep_attrs = regex::Regex::new(r#"<Representation\b[^>]*>"#)
                 .ok()
-                .and_then(|re| re.captures(rep_block).map(|c| xml_attrs(c.get(0).unwrap().as_str())))
+                .and_then(|re| {
+                    re.captures(rep_block)
+                        .map(|c| xml_attrs(c.get(0).unwrap().as_str()))
+                })
                 .unwrap_or_default();
             let rep_id = rep_attrs.get("id").cloned().unwrap_or_default();
             let bandwidth = rep_attrs.get("bandwidth").cloned().unwrap_or_default();
             if !init.is_empty() {
                 parts.push(StreamPart {
                     url: resolve_url(&base_url, &init),
-                    range: attrs.get("initializationrange").and_then(|v| parse_byte_range(v)),
+                    range: attrs
+                        .get("initializationrange")
+                        .and_then(|v| parse_byte_range(v)),
                     key: None,
                 });
             }
@@ -1701,13 +1843,19 @@ fn dash_parts(
                 if let Some(c) = number_width_re().captures(&u) {
                     let w: usize = c[1].parse().unwrap_or(0);
                     let formatted = format!("{:0width$}", n, width = w);
-                    u = number_width_re().replace_all(&u, formatted.as_str()).to_string();
+                    u = number_width_re()
+                        .replace_all(&u, formatted.as_str())
+                        .to_string();
                 }
                 u = u.replace("$Number$", &n.to_string());
                 if u.contains('$') {
                     return Err("DASH 模板包含暂不支持的变量".into());
                 }
-                parts.push(StreamPart { url: resolve_url(&base_url, &u), range: None, key: None });
+                parts.push(StreamPart {
+                    url: resolve_url(&base_url, &u),
+                    range: None,
+                    key: None,
+                });
             }
         }
     }
@@ -1726,13 +1874,20 @@ fn decrypt_hls(mut data: Vec<u8>, key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>, 
     if key.len() != 16 {
         return Err("HLS key 长度不是 16 字节".into());
     }
-    let cipher = cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
-        .map_err(|e| e.to_string())?;
-    let plain = cipher
+    let cipher =
+        cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv).map_err(|e| e.to_string())?;
+    let plain_len = cipher
         .decrypt_padded_mut::<Pkcs7>(&mut data)
-        .map_err(|e| format!("HLS 解密失败: {:?}", e))?;
-    Ok(plain.to_vec())
+        .map_err(|e| format!("HLS 解密失败: {:?}", e))?
+        .len();
+    // 原地解密后直接截断，避免整片再拷贝一次。
+    data.truncate(plain_len);
+    Ok(data)
 }
+
+#[allow(clippy::too_many_arguments)]
+/// 乱序下载、按序写盘时暂存在内存中的已完成分片。
+type PartReady = Arc<(Mutex<std::collections::HashMap<usize, Vec<u8>>>, Condvar)>;
 
 #[allow(clippy::too_many_arguments)]
 fn run_manifest(
@@ -1751,10 +1906,29 @@ fn run_manifest(
     *state.kind.lock().unwrap() = if hls { "hls" } else { "dash" }.into();
     task.set_status("running");
     task.emit(json!({"type":"manifest","kind": if hls {"hls"} else {"dash"}, "url": state.url}));
+    let cred_origin = parse_url(&state.url)
+        .map(|p| p.origin())
+        .unwrap_or_default();
     let parts = if hls {
-        hls_parts(&state.url, &state.url, &cache, &headers, bind_ip, &bind_if, 0)
+        hls_parts(
+            &state.url,
+            &state.url,
+            &cache,
+            &headers,
+            bind_ip,
+            &bind_if,
+            &cred_origin,
+            0,
+        )
     } else {
-        dash_parts(&state.url, &cache, &headers, bind_ip, &bind_if)
+        dash_parts(
+            &state.url,
+            &cache,
+            &headers,
+            bind_ip,
+            &bind_if,
+            &cred_origin,
+        )
     };
     let parts = match parts {
         Ok(p) => p,
@@ -1766,7 +1940,12 @@ fn run_manifest(
             return;
         }
     };
-    let mut file = match OpenOptions::new().create(true).truncate(true).write(true).open(&data_path) {
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&data_path)
+    {
         Ok(f) => f,
         Err(e) => {
             let msg = format!("创建文件失败: {}", e);
@@ -1776,60 +1955,133 @@ fn run_manifest(
             return;
         }
     };
+    let parts = Arc::new(parts);
     let total_parts = parts.len();
-    state.parts_total.store(total_parts as u64, Ordering::Relaxed);
+    state
+        .parts_total
+        .store(total_parts as u64, Ordering::Relaxed);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let ready: PartReady = Arc::new((Mutex::new(std::collections::HashMap::new()), Condvar::new()));
+    let failed: Arc<Mutex<Option<(usize, String)>>> = Arc::new(Mutex::new(None));
+    // 小并发预取：乱序下载、按序落盘，内存中最多缓存在途分片。
+    let worker_count = total_parts.clamp(1, 4);
+    let mut workers = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let parts = parts.clone();
+        let cache = cache.clone();
+        let headers = headers.clone();
+        let bind_if = bind_if.clone();
+        let cancel_task = task.clone();
+        let next_idx = next_idx.clone();
+        let ready = ready.clone();
+        let failed = failed.clone();
+        let cred_origin = cred_origin.clone();
+        workers.push(thread::spawn(move || loop {
+            if cancel_task.is_cancelled() || failed.lock().unwrap().is_some() {
+                break;
+            }
+            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+            if i >= parts.len() {
+                break;
+            }
+            let p = &parts[i];
+            let mut r = Err("未开始".to_string());
+            for attempt in 0..3 {
+                r = fetch_bytes(
+                    &p.url,
+                    &cache,
+                    &headers,
+                    bind_ip,
+                    &bind_if,
+                    p.range,
+                    &cred_origin,
+                );
+                if r.is_ok() || cancel_task.is_cancelled() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+            }
+            match r {
+                Ok(mut bytes) => {
+                    if let Some((key, iv)) = &p.key {
+                        match decrypt_hls(bytes, key, iv) {
+                            Ok(plain) => bytes = plain,
+                            Err(e) => {
+                                *failed.lock().unwrap() = Some((i, e));
+                                ready.1.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                    ready.0.lock().unwrap().insert(i, bytes);
+                    ready.1.notify_all();
+                }
+                Err(e) => {
+                    if !cancel_task.is_cancelled() {
+                        *failed.lock().unwrap() = Some((i, e));
+                    }
+                    ready.1.notify_all();
+                    break;
+                }
+            }
+        }));
+    }
     let mut done_parts = 0usize;
     let mut total_bytes = 0u64;
-    for (i, p) in parts.iter().enumerate() {
+    let mut written = 0usize;
+    let mut err_msg: Option<String> = None;
+    while written < total_parts {
         if task.is_cancelled() {
             break;
         }
-        let mut r = Err("未开始".to_string());
-        for attempt in 0..3 {
-            r = fetch_bytes(&p.url, &cache, &headers, bind_ip, &bind_if, p.range);
-            if r.is_ok() {
+        let mut guard = ready.0.lock().unwrap();
+        while !guard.contains_key(&written) {
+            if let Some((_, e)) = failed.lock().unwrap().as_ref() {
+                err_msg = Some(e.clone());
                 break;
             }
-            thread::sleep(Duration::from_millis(250 * (attempt + 1)));
-        }
-        match r {
-            Ok(mut bytes) => {
-                if let Some((key, iv)) = &p.key {
-                    match decrypt_hls(bytes, key, iv) {
-                        Ok(plain) => bytes = plain,
-                        Err(e) => {
-                            *state.error.lock().unwrap() = Some(e.clone());
-                            *state.status.lock().unwrap() = "error".into();
-                            task.emit(json!({"type":"error","message":e}));
-                            task.finish("error", json!({"error":e}));
-                            return;
-                        }
-                    }
-                }
-                if let Err(e) = file.write_all(&bytes) {
-                    let msg = format!("写入文件失败: {}", e);
-                    *state.error.lock().unwrap() = Some(msg.clone());
-                    *state.status.lock().unwrap() = "error".into();
-                    task.finish("error", json!({"error":msg}));
-                    return;
-                }
-                total_bytes += bytes.len() as u64;
-                state.done.store(total_bytes, Ordering::Relaxed);
-                done_parts += 1;
-                state.parts_done.store(done_parts as u64, Ordering::Relaxed);
-                task.emit(json!({
-                    "type":"part", "index": i, "done_parts": done_parts, "total_parts": total_parts,
-                    "bytes": total_bytes, "url": p.url
-                }));
+            if task.is_cancelled() {
+                break;
             }
-            Err(e) => {
-                *state.error.lock().unwrap() = Some(e.clone());
-                *state.status.lock().unwrap() = "error".into();
-                task.emit(json!({"type":"error","message":e}));
-                task.finish("error", json!({"error":e}));
-                return;
-            }
+            let (g, _) = ready
+                .1
+                .wait_timeout(guard, Duration::from_millis(200))
+                .unwrap();
+            guard = g;
         }
+        if err_msg.is_some() || task.is_cancelled() {
+            break;
+        }
+        let Some(bytes) = guard.remove(&written) else {
+            continue;
+        };
+        drop(guard);
+        if let Err(e) = file.write_all(&bytes) {
+            err_msg = Some(format!("写入文件失败: {}", e));
+            break;
+        }
+        total_bytes += bytes.len() as u64;
+        state.done.store(total_bytes, Ordering::Relaxed);
+        done_parts += 1;
+        state.parts_done.store(done_parts as u64, Ordering::Relaxed);
+        task.emit(json!({
+            "type":"part", "index": written, "done_parts": done_parts, "total_parts": total_parts,
+            "bytes": total_bytes, "url": parts[written].url
+        }));
+        written += 1;
+    }
+    if err_msg.is_none() && !task.is_cancelled() {
+        for w in workers {
+            let _ = w.join();
+        }
+    }
+    // 出错/暂停时不 join：在途请求线程自行结束，避免界面卡在收尾。
+    if let Some(e) = err_msg {
+        *state.error.lock().unwrap() = Some(e.clone());
+        *state.status.lock().unwrap() = "error".into();
+        task.emit(json!({"type":"error","message":e}));
+        task.finish("error", json!({"error":e}));
+        return;
     }
     let cancelled = task.is_cancelled();
     if cancelled {
@@ -1845,10 +2097,13 @@ fn run_manifest(
         state.done.store(total_bytes, Ordering::Relaxed);
         *state.status.lock().unwrap() = "done".into();
         task.emit(json!({"type":"done","path":final_path.to_string_lossy(),"size":total_bytes,"parts":total_parts}));
-        task.finish("done", json!({
-            "path": final_path.to_string_lossy(), "size": total_bytes,
-            "name": state.name, "parts": total_parts, "kind": if hls {"hls"} else {"dash"}
-        }));
+        task.finish(
+            "done",
+            json!({
+                "path": final_path.to_string_lossy(), "size": total_bytes,
+                "name": state.name, "parts": total_parts, "kind": if hls {"hls"} else {"dash"}
+            }),
+        );
     } else {
         let msg = "文件重命名失败".to_string();
         *state.error.lock().unwrap() = Some(msg.clone());
@@ -1966,6 +2221,8 @@ fn download_chunk(
     bind_ip: Option<IpAddr>,
     bind_if: &str,
     conn_cap: &AtomicUsize,
+    buf: &mut [u8],
+    split_guard: &Mutex<()>,
 ) -> Result<(), String> {
     let mut last_err = String::new();
     // 非 Range 模式无法从中间续传：每次重试都从头写，进度也必须归零。
@@ -1994,7 +2251,8 @@ fn download_chunk(
         let entry = &pool[pool_pick(pool, pref, rank, attempt as usize)];
         let mut req = build_req("GET", &entry.url, headers);
         // 用户自定义 Range 会破坏分段调度，统一忽略。
-        req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("range"));
+        req.headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("range"));
         req.bind_ip = bind_ip;
         req.bind_if = bind_if.to_string();
         req.pin_ip = entry.ip.parse().ok();
@@ -2057,7 +2315,6 @@ fn download_chunk(
     if !supports_range && resp.status != 200 {
         return Err(format!("HTTP {}", resp.status));
     }
-    let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -2070,7 +2327,10 @@ fn download_chunk(
         let read_len = remain.min(buf.len() as u64) as usize;
         let n = match resp.reader.read(&mut buf[..read_len]) {
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
                 return Err(e.to_string());
             }
             Err(e) => return Err(e.to_string()),
@@ -2082,20 +2342,25 @@ fn download_chunk(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        // 读操作期间分段可能被 supervisor 拆小：写之前重新取上界并裁剪，
-        // 保证不会写到新分段的区间，也不会重复计数。
-        let cap_now = end.min(limit.load(Ordering::Relaxed));
-        let allowed = (cap_now.saturating_sub(start + offset) + 1).min(n as u64) as usize;
-        if allowed == 0 {
-            break;
-        }
-        let write_at = start + offset;
-        file.write_at(&buf[..allowed], write_at)
-            .map_err(|e| e.to_string())?;
-        offset += allowed as u64;
-        chunk_done.store(offset, Ordering::Relaxed);
-        worker.bytes.fetch_add(allowed as u64, Ordering::Relaxed);
-        if allowed < n {
+        // 与 supervisor 的拆分互斥：取上界、裁剪、落盘在锁内完成，
+        // 保证拆分后的新分段区间绝不会被旧线程越界写入或重复计数。
+        let allowed = {
+            let _sg = split_guard.lock().unwrap();
+            let cap_now = end.min(limit.load(Ordering::Relaxed));
+            let allowed = (cap_now.saturating_sub(start + offset) + 1).min(n as u64) as usize;
+            if allowed == 0 {
+                0
+            } else {
+                let write_at = start + offset;
+                file.write_at(&buf[..allowed], write_at)
+                    .map_err(|e| e.to_string())?;
+                offset += allowed as u64;
+                chunk_done.store(offset, Ordering::Relaxed);
+                worker.bytes.fetch_add(allowed as u64, Ordering::Relaxed);
+                allowed
+            }
+        };
+        if allowed == 0 || allowed < n {
             break;
         }
     }
@@ -2157,25 +2422,35 @@ pub fn detail(args: &Value) -> Result<Value, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let workers: Vec<Value> = state.workers.lock().unwrap().iter().map(|w| {
-        let started = w.started_ms.load(Ordering::Relaxed);
-        // 已工作时长（毫秒）；未开始的行为 0，前端据此隐藏平均速度。
-        let elapsed_ms = if started == 0 { 0 } else { now_ms.saturating_sub(started) };
-        json!({
-            "id": w.id,
-            "ip": *w.ip.lock().unwrap(),
-            "dns": *w.dns.lock().unwrap(),
-            "dns_pref": *w.dns_pref.lock().unwrap(),
-            "cdn": *w.cdn.lock().unwrap(),
-            "bytes": w.bytes.load(Ordering::Relaxed),
-            "mbps": (w.speed_kbps.load(Ordering::Relaxed) as f64) / 100.0,
-            "chunks": w.chunks.load(Ordering::Relaxed),
-            "state": *w.state.lock().unwrap(),
-            "last_error": *w.last_error.lock().unwrap(),
-            "elapsed_ms": elapsed_ms,
-            "errs": w.errs.load(Ordering::Relaxed),
+    let workers: Vec<Value> = state
+        .workers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            let started = w.started_ms.load(Ordering::Relaxed);
+            // 已工作时长（毫秒）；未开始的行为 0，前端据此隐藏平均速度。
+            let elapsed_ms = if started == 0 {
+                0
+            } else {
+                now_ms.saturating_sub(started)
+            };
+            json!({
+                "id": w.id,
+                "ip": *w.ip.lock().unwrap(),
+                "dns": *w.dns.lock().unwrap(),
+                "dns_pref": *w.dns_pref.lock().unwrap(),
+                "cdn": *w.cdn.lock().unwrap(),
+                "bytes": w.bytes.load(Ordering::Relaxed),
+                "mbps": (w.speed_kbps.load(Ordering::Relaxed) as f64) / 100.0,
+                "chunks": w.chunks.load(Ordering::Relaxed),
+                "state": *w.state.lock().unwrap(),
+                "last_error": *w.last_error.lock().unwrap(),
+                "elapsed_ms": elapsed_ms,
+                "errs": w.errs.load(Ordering::Relaxed),
+            })
         })
-    }).collect();
+        .collect();
     let cdn_entries = state.cdn.lock().unwrap().clone();
     // 参与分流的 DNS 台数（按归属下标去重）。
     let dns_total = {
@@ -2424,7 +2699,8 @@ pub fn delete(args: &Value) -> Result<Value, String> {
         .unwrap()
         .remove(id)
         .ok_or_else(|| "任务不存在".to_string())?;
-    release_target(&state.target_key);
+    // 目标文件锁由任务线程持有的 TargetLease 在真正退出时释放；
+    // 这里提前释放会让新建的同名任务与尚未停下的旧线程同时写同一个临时文件。
     let task = crate::get_task(id).ok();
     if let Some(t) = task.as_ref() {
         t.cancel.store(true, Ordering::Relaxed);
@@ -2467,7 +2743,10 @@ mod tests {
 
     #[test]
     fn name_from_url_decodes_percent() {
-        assert_eq!(name_from_url("https://a.test/%E4%B8%AD%E6%96%87.zip?x=1"), "中文.zip");
+        assert_eq!(
+            name_from_url("https://a.test/%E4%B8%AD%E6%96%87.zip?x=1"),
+            "中文.zip"
+        );
         assert_eq!(
             name_from_url("https://speed.cloudflare.com/__down?bytes=1"),
             "netpulse_download.bin"

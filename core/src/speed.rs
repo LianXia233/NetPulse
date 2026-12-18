@@ -65,8 +65,7 @@ fn rnd(seed: &mut u64) -> u64 {
 }
 
 pub fn start(args: Value) -> Result<Value, String> {
-    let p: SpeedParams =
-        serde_json::from_value(args).map_err(|e| format!("参数无效: {}", e))?;
+    let p: SpeedParams = serde_json::from_value(args).map_err(|e| format!("参数无效: {}", e))?;
     if p.endpoints.is_empty() {
         return Err("至少需要一个测速地址".into());
     }
@@ -240,6 +239,19 @@ fn run(p: SpeedParams, task: Arc<Task>) {
     let dns_total = dns_used.len();
     let deadline = Instant::now() + Duration::from_millis(p.duration_ms.clamp(1000, 600000));
     let limit = p.total_limit_bytes;
+    // 上传载荷只生成一次（每次进程启动内容不同），所有 worker 共享，省掉每线程 4MB 缓冲。
+    let upload_body: Option<Arc<Vec<u8>>> = if p.mode == "upload" {
+        let len = 4 * 1024 * 1024;
+        let mut v = vec![0u8; len];
+        let mut s = crate::rand_u64();
+        for chunk in v.chunks_mut(4) {
+            let r = rnd(&mut s) as u32;
+            chunk.copy_from_slice(&r.to_le_bytes()[..chunk.len()]);
+        }
+        Some(Arc::new(v))
+    } else {
+        None
+    };
 
     let mut handles = Vec::new();
     for i in 0..workers {
@@ -254,10 +266,25 @@ fn run(p: SpeedParams, task: Arc<Task>) {
         let buffer = p.buffer_kb.clamp(4, 4096) * 1024;
         let bind_if = bind_if.clone();
         let dns_used = dns_used.clone();
+        let upload_body = upload_body.clone();
         handles.push(thread::spawn(move || {
             worker(
-                i, routes, mode, buffer, cache, bytes, errors, active, task, cancel, deadline,
-                limit, bind_ip, bind_if, dns_used,
+                i,
+                routes,
+                mode,
+                buffer,
+                cache,
+                bytes,
+                errors,
+                active,
+                task,
+                cancel,
+                deadline,
+                limit,
+                bind_ip,
+                bind_if,
+                dns_used,
+                upload_body,
             )
         }));
     }
@@ -376,6 +403,7 @@ fn worker(
     bind_ip: Option<IpAddr>,
     bind_if: Arc<String>,
     dns_used: Arc<Vec<usize>>,
+    upload_body: Option<Arc<Vec<u8>>>,
 ) {
     let endpoint_count = routes.len().max(1);
     // 每条线程固定一台首选 DNS，多 DNS 才会被真正用满而不是全挤在第一台。
@@ -392,21 +420,11 @@ fn worker(
     task.emit(json!({
         "type": "worker", "idx": idx, "endpoint": first, "state": "start", "dns_pref": pref
     }));
-    let mut seed = (Instant::now().elapsed().as_nanos() as u64) ^ ((idx as u64) << 32) ^ 0x9E3779B97F4A7C15;
+    let mut seed = crate::rand_u64() ^ ((idx as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
     // 记录上一次上报的出口，路由变化（换 DNS / 换 IP）时再发一条事件。
     let mut last_route: Option<(String, String)> = None;
-    let body = if mode == "upload" {
-        let len = 4 * 1024 * 1024;
-        let mut v = vec![0u8; len];
-        let mut s = seed;
-        for chunk in v.chunks_mut(4) {
-            let r = rnd(&mut s) as u32;
-            chunk.copy_from_slice(&r.to_le_bytes()[..chunk.len()]);
-        }
-        Some(Arc::new(v))
-    } else {
-        None
-    };
+    // 下载缓冲按线程复用，重连时不再重复分配。
+    let mut io_buf = vec![0u8; buffer];
     let mut attempt = 0usize;
     while !cancel.load(Ordering::Relaxed)
         && Instant::now() < deadline
@@ -423,7 +441,7 @@ fn worker(
         let result = if mode == "upload" {
             upload_once(
                 &route,
-                body.as_ref().unwrap(),
+                upload_body.as_ref().unwrap(),
                 &cache,
                 &bytes,
                 bind_ip,
@@ -434,7 +452,7 @@ fn worker(
             download_once(
                 idx,
                 &route,
-                buffer,
+                &mut io_buf,
                 &cache,
                 &bytes,
                 &cancel,
@@ -468,7 +486,7 @@ fn worker(
 fn download_once(
     idx: usize,
     route: &SpeedRoute,
-    buffer: usize,
+    buf: &mut [u8],
     cache: &ResolveCache,
     bytes: &Arc<AtomicU64>,
     cancel: &Arc<AtomicBool>,
@@ -496,7 +514,8 @@ fn download_once(
         .push(("Range".into(), format!("bytes={}-", offset)));
     req.headers
         .push(("Cache-Control".into(), "no-cache".into()));
-    req.headers.push(("Accept-Encoding".into(), "identity".into()));
+    req.headers
+        .push(("Accept-Encoding".into(), "identity".into()));
     let resp = send(&req, cache)?;
     let status = resp.status;
     if status == 416 {
@@ -520,14 +539,18 @@ fn download_once(
         if r.status != 200 && r.status != 206 {
             return Err(format!("HTTP {}", r.status));
         }
-        let mut buf = vec![0u8; buffer];
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            let n = match r.reader.read(&mut buf) {
+            let n = match r.reader.read(buf) {
                 Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => return Ok(()),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(())
+                }
                 Err(e) => return Err(e.to_string()),
             };
             if n == 0 {
@@ -541,14 +564,18 @@ fn download_once(
         return Err(format!("HTTP {}", status));
     }
     let mut r = resp;
-    let mut buf = vec![0u8; buffer];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let n = match r.reader.read(&mut buf) {
+        let n = match r.reader.read(buf) {
             Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                return Ok(())
+            }
             Err(e) => return Err(e.to_string()),
         };
         if n == 0 {
@@ -604,9 +631,6 @@ fn upload_once(
         .push(("Content-Type".into(), "application/octet-stream".into()));
     req.headers
         .push(("Cache-Control".into(), "no-cache".into()));
-    req.headers
-        .push(("Content-Length".into(), body.len().to_string()));
-    req.headers.push(("Connection".into(), "close".into()));
     req.body = Some(body.clone());
     let counter = bytes.clone();
     req.write_progress = Some(std::sync::Arc::new(move |n| {
@@ -628,7 +652,6 @@ fn upload_once(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,10 +660,30 @@ mod tests {
     #[test]
     fn pick_route_prefers_own_dns() {
         let group = vec![
-            SpeedRoute { endpoint: "e".into(), ip: "1.1.1.1".into(), dns: "a".into(), dns_idx: 0 },
-            SpeedRoute { endpoint: "e".into(), ip: "2.2.2.2".into(), dns: "b".into(), dns_idx: 1 },
-            SpeedRoute { endpoint: "e".into(), ip: "3.3.3.3".into(), dns: "a".into(), dns_idx: 0 },
-            SpeedRoute { endpoint: "e".into(), ip: String::new(), dns: "自动".into(), dns_idx: usize::MAX },
+            SpeedRoute {
+                endpoint: "e".into(),
+                ip: "1.1.1.1".into(),
+                dns: "a".into(),
+                dns_idx: 0,
+            },
+            SpeedRoute {
+                endpoint: "e".into(),
+                ip: "2.2.2.2".into(),
+                dns: "b".into(),
+                dns_idx: 1,
+            },
+            SpeedRoute {
+                endpoint: "e".into(),
+                ip: "3.3.3.3".into(),
+                dns: "a".into(),
+                dns_idx: 0,
+            },
+            SpeedRoute {
+                endpoint: "e".into(),
+                ip: String::new(),
+                dns: "自动".into(),
+                dns_idx: usize::MAX,
+            },
         ];
         // 首选 DNS 0 有两条节点：前两次尝试只在组内换，且按 rank 错开。
         assert_eq!(pick_route(&group, Some(0), 0, 0).ip, "1.1.1.1");
@@ -684,7 +727,10 @@ mod tests {
         }
         println!("dns_pref={:?} dns_server={:?}", prefs, servers);
         assert!(!prefs.is_empty(), "应至少有一条连接上报出口");
-        assert!(prefs.len() >= 2 || servers.len() <= 1, "worker 应分散到多台 DNS");
+        assert!(
+            prefs.len() >= 2 || servers.len() <= 1,
+            "worker 应分散到多台 DNS"
+        );
         // 等测速收尾，确保采样线程正常结束。
         for _ in 0..40 {
             if *task.status.lock().unwrap() != "running" {

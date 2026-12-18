@@ -14,7 +14,7 @@ mod webfetch;
 
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -52,6 +52,40 @@ impl Task {
 
 static TASKS: OnceLock<Mutex<HashMap<String, Arc<Task>>>> = OnceLock::new();
 static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 密码学随机字节：优先读 `/dev/urandom`，失败时退化为时间 + 地址混合的 splitmix64。
+/// 用于 DNS/STUN 事务 ID、测速随机偏移与上传载荷种子等安全相关场景。
+pub fn rand_bytes(buf: &mut [u8]) {
+    use std::io::Read;
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        if f.read_exact(buf).is_ok() {
+            return;
+        }
+    }
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let stack_mark = &CTR as *const AtomicU64 as u64;
+    let mut s =
+        now ^ stack_mark.rotate_left(17) ^ CTR.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    for chunk in buf.chunks_mut(8) {
+        s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = s;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+}
+
+pub fn rand_u64() -> u64 {
+    let mut b = [0u8; 8];
+    rand_bytes(&mut b);
+    u64::from_le_bytes(b)
+}
 
 pub fn tasks() -> &'static Mutex<HashMap<String, Arc<Task>>> {
     TASKS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -178,8 +212,26 @@ fn dispatch(raw: &str) -> String {
     }
 }
 
+/// 把响应字符串打包成 `[u32 LE 长度][UTF-8 字节]` 的 malloc 缓冲区，
+/// 避免 Dart 侧靠逐字节扫描 NUL 来找结尾（大响应会被 8MB 上限截断）。
+fn into_framed_buf(out: String) -> *mut c_char {
+    let clean = out.replace('\u{0}', "");
+    let bytes = clean.as_bytes();
+    let len = bytes.len() as u32;
+    unsafe {
+        let p = libc::malloc(4 + bytes.len()) as *mut u8;
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        std::ptr::copy_nonoverlapping(len.to_le_bytes().as_ptr(), p, 4);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(4), bytes.len());
+        p as *mut c_char
+    }
+}
+
 /// # Safety
 /// `req` 必须是有效的、以 NUL 结尾的 C 字符串指针，或为空指针。
+/// 返回 `[u32 LE 长度][UTF-8 JSON]` 的缓冲区，必须用 `np_free` 释放。
 #[no_mangle]
 pub unsafe extern "C" fn np_call(req: *const c_char) -> *mut c_char {
     let raw = if req.is_null() {
@@ -189,16 +241,18 @@ pub unsafe extern "C" fn np_call(req: *const c_char) -> *mut c_char {
     };
     let out = std::panic::catch_unwind(|| dispatch(&raw))
         .unwrap_or_else(|_| json!({"ok": false, "error": "core panic"}).to_string());
-    CString::new(out.replace('\u{0}', ""))
-        .unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap())
-        .into_raw()
+    into_framed_buf(out)
 }
 
+/// # Safety
+/// 返回值必须用 `np_free` 释放。
 #[no_mangle]
 pub extern "C" fn np_version() -> *mut c_char {
-    CString::new("netpulse-core 0.1.0").unwrap().into_raw()
+    into_framed_buf("netpulse-core 0.1.0".to_string())
 }
 
+/// # Safety
+/// `len` 任意，分配失败返回空指针。
 #[no_mangle]
 pub extern "C" fn np_alloc(len: u32) -> *mut u8 {
     unsafe { libc::malloc(len as usize) as *mut u8 }
@@ -218,6 +272,36 @@ pub unsafe extern "C" fn np_dealloc(ptr: *mut u8) {
 #[no_mangle]
 pub unsafe extern "C" fn np_free(ptr: *mut c_char) {
     if !ptr.is_null() {
-        drop(CString::from_raw(ptr));
+        libc::free(ptr as *mut libc::c_void);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn rand_not_degenerate() {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        rand_bytes(&mut a);
+        rand_bytes(&mut b);
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 16]);
+    }
+
+    #[test]
+    fn np_call_returns_length_framed_payload() {
+        let req = CString::new(r#"{"cmd":"ping"}"#).unwrap();
+        unsafe {
+            let p = np_call(req.as_ptr());
+            assert!(!p.is_null());
+            let len = std::ptr::read_unaligned(p as *const u32) as usize;
+            let slice = std::slice::from_raw_parts(p.add(4) as *const u8, len);
+            let text = std::str::from_utf8(slice).unwrap();
+            assert!(text.contains("\"pong\":true"), "{text}");
+            np_free(p);
+        }
     }
 }
