@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -34,6 +35,9 @@ class _BrowserPageState extends State<BrowserPage> {
   double _progress = 0;
   String _title = '';
   String _url = '';
+  /// 每次主文档导航重新生成的随机令牌：只有本页注入的桥脚本知道它，
+  /// 防止任意被访问网页直接调用 NpPage 通道操作原生能力。
+  String _pageToken = '';
   List<Map<String, dynamic>> _links = [];
   AppStore? _store;
   bool _settingsApplied = false;
@@ -57,6 +61,15 @@ class _BrowserPageState extends State<BrowserPage> {
     caseSensitive: false,
   );
 
+  static String _newPageToken() {
+    final rnd = Random.secure();
+    final sb = StringBuffer();
+    for (var i = 0; i < 16; i++) {
+      sb.write(rnd.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return sb.toString();
+  }
+
   @override
   void initState() {
     super.initState();
@@ -68,6 +81,7 @@ class _BrowserPageState extends State<BrowserPage> {
         NavigationDelegate(
           onProgress: (p) => setState(() => _progress = p / 100),
           onPageStarted: (url) {
+            _pageToken = _newPageToken();
             setState(() {
               _loading = true;
               _url = url;
@@ -1262,7 +1276,7 @@ class _BrowserPageState extends State<BrowserPage> {
         try {
           final js = await rootBundle.loadString(item.asset);
           if (js.isEmpty) continue;
-          await _controller.runJavaScript(_userScriptWrapper(key, js));
+          await _controller.runJavaScript(_userScriptWrapper(key, js, _pageToken));
           _injectedScripts.add(key);
         } catch (_) {}
       }
@@ -1306,13 +1320,14 @@ class _BrowserPageState extends State<BrowserPage> {
         );
         if (shim.isNotEmpty) {
           await _controller.runJavaScript(
-            _userScriptWrapper('shim:${script.id}', shim),
+            _userScriptWrapper('shim:${script.id}', shim, _pageToken),
           );
         }
         await _controller.runJavaScript(
           _userScriptWrapper(
             key,
             '${payload.requires}\n;\n${payload.body}',
+            _pageToken,
           ),
         );
         _injectedScripts.add(key);
@@ -1389,14 +1404,15 @@ class _BrowserPageState extends State<BrowserPage> {
     return re.hasMatch(url.trim());
   }
 
-  static String _userScriptWrapper(String key, String body) {
+  static String _userScriptWrapper(String key, String body, String token) {
     final safeKey = jsonEncode(key);
     return """
 (function(){
   if (!window.__npUsLoaded) window.__npUsLoaded = {};
   if (window.__npUsLoaded[$safeKey]) return;
   window.__npUsLoaded[$safeKey] = 1;
-$_netpulseBridgeJs
+  var __npPageToken = ${jsonEncode(token)};
+${_netpulseBridgeJs()}
   try {
 $body
   } catch (e) {
@@ -1446,7 +1462,7 @@ $body
           if (scripts.isEmpty) continue;
           try {
             await _controller.runJavaScript(
-              _pageScriptWrapper('$key#$bi', scripts.join('\n;\n')),
+              _pageScriptWrapper('$key#$bi', scripts.join('\n;\n'), _pageToken),
             );
           } catch (_) {}
         }
@@ -1455,42 +1471,51 @@ $body
   }
 
   /// 页面侧 `window.netpulse` 桥：插件脚本与用户脚本共用一份。
-  static const String _netpulseBridgeJs = '''
+  /// 令牌放在闭包变量里，不挂到 window 上，页面自身脚本读不到。
+  static String _netpulseBridgeJs() {
+    return """
   if (!window.netpulse) {
-    window.__npPagePending = window.__npPagePending || {};
-    window.__npPageReply = window.__npPageReply || function(id, ok, payload) {
-      var p = window.__npPagePending[id];
-      if (!p) return;
-      delete window.__npPagePending[id];
-      var value;
-      try { value = JSON.parse(payload || 'null'); } catch (e) { value = null; }
-      if (ok) p.resolve(value); else p.reject(new Error(String(payload || '解析失败')));
-    };
-    var seq = 0;
-    function npPageCall(op, data) {
-      return new Promise(function(resolve, reject) {
-        var id = 'p' + (++seq) + '_' + Date.now();
-        window.__npPagePending[id] = { resolve: resolve, reject: reject };
-        NpPage.postMessage(JSON.stringify({ id: id, op: op, data: data || {} }));
-      });
-    }
-    window.netpulse = {
-      download: function(opts) { return npPageCall('download', opts || {}); },
-      direct: function(opts) { return npPageCall('direct', opts || {}); },
-      invoke: function(name, args) { return npPageCall('invoke', { name: name, args: args || {} }); }
-    };
+    (function() {
+      window.__npPagePending = window.__npPagePending || {};
+      window.__npPageReply = window.__npPageReply || function(id, ok, payload) {
+        var p = window.__npPagePending[id];
+        if (!p) return;
+        delete window.__npPagePending[id];
+        var value;
+        try { value = JSON.parse(payload || 'null'); } catch (e) { value = null; }
+        if (ok) p.resolve(value); else p.reject(new Error(String(payload || '解析失败')));
+      };
+      var seq = 0;
+      function npPageCall(op, data) {
+        return new Promise(function(resolve, reject) {
+          var id = 'p' + (++seq) + '_' + Date.now();
+          window.__npPagePending[id] = { resolve: resolve, reject: reject };
+          NpPage.postMessage(JSON.stringify({ id: id, op: op, data: data || {}, token: __npPageToken }));
+        });
+      }
+      window.__npPageCall = function(op, data) {
+        return npPageCall(op, data || {});
+      };
+      window.netpulse = {
+        download: function(opts) { return npPageCall('download', opts || {}); },
+        direct: function(opts) { return npPageCall('direct', opts || {}); },
+        invoke: function(name, args) { return npPageCall('invoke', { name: name, args: args || {} }); }
+      };
+    })();
   }
-''';
+""";
+  }
 
   /// 页面脚本执行壳：提供 `window.netpulse` 桥，并按 key 做一次性保护。
-  static String _pageScriptWrapper(String key, String body) {
+  static String _pageScriptWrapper(String key, String body, String token) {
     final safeKey = jsonEncode(key);
     return """
 (function(){
   if (!window.__npInjected) window.__npInjected = {};
   if (window.__npInjected[$safeKey]) return;
   window.__npInjected[$safeKey] = 1;
-$_netpulseBridgeJs
+  var __npPageToken = ${jsonEncode(token)};
+${_netpulseBridgeJs()}
   try {
 $body
   } catch (e) {
@@ -1511,6 +1536,9 @@ $body
     }
     final id = req['id']?.toString() ?? '';
     final op = req['op']?.toString() ?? '';
+    final token = req['token']?.toString() ?? '';
+    // 只接受本页注入脚本带令牌的调用；普通网页脚本没有令牌，一律静默丢弃。
+    if (_pageToken.isEmpty || token != _pageToken) return;
     final data = req['data'] is Map
         ? (req['data'] as Map).cast<String, dynamic>()
         : <String, dynamic>{};
@@ -1590,6 +1618,11 @@ $body
           ? (data['args'] as Map).cast<String, dynamic>()
           : <String, dynamic>{};
       if (name == 'installScript') {
+        // 仅允许脚本托管站页面上触发安装，防止任意网页静默安装用户脚本。
+        if (!_scriptInstallAllowedFromPage()) {
+          _replyPage(id, false, '当前页面不允许安装用户脚本');
+          return;
+        }
         final pageUrl = args['pageUrl']?.toString() ?? '';
         final url = args['url']?.toString() ?? '';
         final store = UserScriptStore.i;
@@ -1689,6 +1722,22 @@ $body
     } else {
       _replyPage(id, false, '不支持的操作: $op');
     }
+  }
+
+  bool _scriptInstallAllowedFromPage() {
+    final uri = Uri.tryParse(_url.trim());
+    final host = (uri?.host ?? '').toLowerCase();
+    if (host.isEmpty) return false;
+    const allowed = [
+      'greasyfork.org',
+      'greasyfork.org.cn',
+      'sleazyfork.org',
+      'openuserjs.org',
+      'github.com',
+      'raw.githubusercontent.com',
+      'gist.githubusercontent.com',
+    ];
+    return allowed.any((d) => host == d || host.endsWith('.$d'));
   }
 
   void _replyPage(String id, bool ok, Object? payload) {

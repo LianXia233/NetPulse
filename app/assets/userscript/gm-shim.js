@@ -39,7 +39,7 @@
         };
       }
       window.__npPagePending[id] = { resolve: resolve, reject: reject };
-      NpPage.postMessage(JSON.stringify({ id: id, op: op, data: data || {} }));
+      NpPage.postMessage(JSON.stringify({ id: id, op: op, data: data || {}, token: (typeof __npPageToken === 'string' ? __npPageToken : '') }));
     });
   }
 
