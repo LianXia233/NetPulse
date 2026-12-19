@@ -111,7 +111,8 @@ class AppStore extends ChangeNotifier {
   ];
   String uploadEndpoint = 'https://speed.cloudflare.com/__up';
   int downloadConnections = 8;
-  int downloadBlockKb = 1024;
+  int downloadMaxTasks = 3;
+  int downloadBlockKb = 512;
   int downloadRetries = 2;
   List<String> downloadMirrors = [];
   List<String> downloadDns = [
@@ -208,7 +209,8 @@ class AppStore extends ChangeNotifier {
           1,
           32,
         );
-        downloadBlockKb = (j['downloadBlockKb'] as int? ?? 1024).clamp(
+        downloadMaxTasks = (j['downloadMaxTasks'] as int? ?? 3).clamp(1, 10);
+        downloadBlockKb = (j['downloadBlockKb'] as int? ?? 512).clamp(
           64,
           8192,
         );
@@ -295,6 +297,7 @@ class AppStore extends ChangeNotifier {
       'uploadEndpoint': uploadEndpoint,
       'uploadEndpoints': uploadEndpoints,
       'downloadConnections': downloadConnections,
+      'downloadMaxTasks': downloadMaxTasks,
       'downloadBlockKb': downloadBlockKb,
       'downloadRetries': downloadRetries,
       'downloadMirrors': downloadMirrors,
@@ -448,6 +451,21 @@ class AppStore extends ChangeNotifier {
     downloadConnections = value.clamp(1, 32);
     save();
     notifyListeners();
+  }
+
+  void setDownloadMaxTasks(int value) {
+    downloadMaxTasks = value.clamp(1, 10);
+    syncCoreDownloadMaxTasks();
+    save();
+    notifyListeners();
+  }
+
+  /// 把「同时下载任务数」同步给 Rust core；core 侧会立即按新上限放行排队任务。
+  void syncCoreDownloadMaxTasks() {
+    try {
+      if (!Core.i.ready) return;
+      Core.i.call('dl_set_max_active', {'max_active': downloadMaxTasks});
+    } catch (_) {}
   }
 
   void setDownloadBlockKb(int value) {

@@ -19,6 +19,7 @@ Future<void> main() async {
   Core.i.init();
   final store = AppStore();
   await store.load();
+  store.syncCoreDownloadMaxTasks();
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
       statusBarColor: Colors.transparent,

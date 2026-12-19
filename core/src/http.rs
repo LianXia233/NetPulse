@@ -14,18 +14,60 @@ use std::time::{Duration, Instant};
 pub trait RW: Read + Write + Send {}
 impl<T: Read + Write + Send> RW for T {}
 
-pub struct Conn(pub Box<dyn RW>);
+pub struct Conn {
+    inner: Box<dyn RW>,
+    /// 同一底层 TCP 的 dup 句柄，仅用于空闲连接健康检查（MSG_PEEK 不消费数据）。
+    probe: Option<TcpStream>,
+}
+impl Conn {
+    fn new(inner: Box<dyn RW>, probe: Option<TcpStream>) -> Self {
+        Self { inner, probe }
+    }
+
+    /// 空闲连接健康检查：对端已关闭、已被 RST 或出现异常可读数据时返回 false。
+    /// Android 上复用被网络/服务端中断的 keep-alive 连接常直接报 os error 103，
+    /// 复用前先剔除这类僵死连接。
+    pub fn is_alive(&self) -> bool {
+        let Some(tcp) = &self.probe else {
+            return true;
+        };
+        if let Ok(Some(_)) = tcp.take_error() {
+            return false;
+        }
+        use std::os::unix::io::AsRawFd;
+        let mut b = [0u8; 1];
+        let n = unsafe {
+            libc::recv(
+                tcp.as_raw_fd(),
+                b.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return false;
+        }
+        if n < 0 {
+            return matches!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(e) if e == libc::EAGAIN || e == libc::EWOULDBLOCK
+            );
+        }
+        // 空闲连接不应再有可读字节：残留的 TLS alert / 协议错误数据同样不可复用。
+        false
+    }
+}
 impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
+        self.inner.read(buf)
     }
 }
 impl Write for Conn {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write(buf)
+        self.inner.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        self.inner.flush()
     }
 }
 
@@ -646,8 +688,9 @@ pub fn tls_connect(host: &str, ip: IpAddr, port: u16, timeout: Duration) -> Resu
     };
     let tls = rustls::ClientConnection::new(cfg, server_name)
         .map_err(|e| format!("TLS 初始化失败: {}", e))?;
-    Ok(Conn(
-        Box::new(rustls::StreamOwned::new(tls, tcp)) as Box<dyn RW>
+    Ok(Conn::new(
+        Box::new(rustls::StreamOwned::new(tls, tcp)) as Box<dyn RW>,
+        None,
     ))
 }
 
@@ -723,7 +766,7 @@ struct PooledConn {
 
 const POOL_MAX_IDLE_PER_KEY: usize = 4;
 const POOL_MAX_TOTAL: usize = 96;
-const POOL_TTL: Duration = Duration::from_secs(20);
+const POOL_TTL: Duration = Duration::from_secs(8);
 
 static POOL: OnceLock<Mutex<HashMap<PoolKey, Vec<PooledConn>>>> = OnceLock::new();
 
@@ -735,7 +778,10 @@ fn pool_take(key: &PoolKey) -> Option<BufReader<Conn>> {
     let mut map = pool().lock().unwrap();
     let list = map.get_mut(key)?;
     while let Some(entry) = list.pop() {
-        if entry.since.elapsed() <= POOL_TTL && entry.reader.buffer().is_empty() {
+        if entry.since.elapsed() <= POOL_TTL
+            && entry.reader.buffer().is_empty()
+            && entry.reader.get_ref().is_alive()
+        {
             return Some(entry.reader);
         }
     }
@@ -1073,21 +1119,61 @@ fn dial(
     tcp.set_nodelay(true).ok();
     tcp.set_read_timeout(Some(req.read_timeout)).ok();
     tcp.set_write_timeout(Some(req.read_timeout)).ok();
+    enable_keepalive(&tcp);
+    let probe = tcp.try_clone().ok();
 
-    let conn = Conn(if parsed.scheme == "https" {
-        let cfg = tls_config();
-        let server_name = match parsed.host.parse::<IpAddr>() {
-            Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
-            Err(_) => rustls::pki_types::ServerName::try_from(parsed.host.clone())
-                .map_err(|_| format!("TLS 主机名无效: {}", parsed.host))?,
-        };
-        let tls = rustls::ClientConnection::new(cfg, server_name)
-            .map_err(|e| format!("TLS 初始化失败: {}", e))?;
-        Box::new(rustls::StreamOwned::new(tls, tcp)) as Box<dyn RW>
-    } else {
-        Box::new(tcp) as Box<dyn RW>
-    });
+    let conn = Conn::new(
+        if parsed.scheme == "https" {
+            let cfg = tls_config();
+            let server_name = match parsed.host.parse::<IpAddr>() {
+                Ok(ip) => rustls::pki_types::ServerName::IpAddress(ip.into()),
+                Err(_) => rustls::pki_types::ServerName::try_from(parsed.host.clone())
+                    .map_err(|_| format!("TLS 主机名无效: {}", parsed.host))?,
+            };
+            let tls = rustls::ClientConnection::new(cfg, server_name)
+                .map_err(|e| format!("TLS 初始化失败: {}", e))?;
+            Box::new(rustls::StreamOwned::new(tls, tcp)) as Box<dyn RW>
+        } else {
+            Box::new(tcp) as Box<dyn RW>
+        },
+        probe,
+    );
     Ok((BufReader::with_capacity(16 * 1024, conn), used_ip))
+}
+
+/// 开启 TCP keepalive，让系统更早发现已失效的移动网络链路，而不是把僵死连接留给下一次请求。
+fn enable_keepalive(tcp: &TcpStream) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = tcp.as_raw_fd();
+        let set = |name: libc::c_int, value: libc::c_int| unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                &value as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        };
+        set(libc::SO_KEEPALIVE, 1);
+        let set_tcp = |name: libc::c_int, value: libc::c_int| unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                name,
+                &value as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        };
+        set_tcp(libc::TCP_KEEPIDLE, 30);
+        set_tcp(libc::TCP_KEEPINTVL, 10);
+        set_tcp(libc::TCP_KEEPCNT, 3);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = tcp;
+    }
 }
 
 fn send_once(

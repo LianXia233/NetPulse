@@ -185,8 +185,9 @@ Future<void> showDownloadSheet(
               min: 64,
               max: 8192,
               divisions: 127,
-              display: (v) =>
-                  '${(v / 1024).toStringAsFixed(v < 1024 ? 2 : 1)} MB',
+              display: (v) => v < 1024
+                  ? '${v.round()} KB'
+                  : '${(v / 1024).toStringAsFixed(1)} MB',
               onChanged: (v) => setSheet(() => blockKb = v),
             ),
             PmSliderRow(

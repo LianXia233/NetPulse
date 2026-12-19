@@ -108,6 +108,23 @@ pub struct DlState {
     pub target_key: String,
     /// dl_delete 请求删除文件时置位，由任务线程退出时统一清理，避免误删仍在写入的文件。
     pub delete_on_exit: AtomicBool,
+    /// 用户主动「停止」标记：取消时据此区分 stopped（停止）与 paused（暂停），
+    /// 两者的临时文件与分块进度都会保留，后续可从头/断点重试。
+    pub stop_requested: AtomicBool,
+}
+
+fn cancel_status(stop_requested: bool) -> &'static str {
+    if stop_requested {
+        "stopped"
+    } else {
+        "paused"
+    }
+}
+
+fn finish_cancelled(state: &DlState, task: &Task, summary: Value) {
+    let st = cancel_status(state.stop_requested.load(Ordering::Relaxed));
+    *state.status.lock().unwrap() = st.into();
+    task.finish(st, summary);
 }
 
 static DLS: OnceLock<Mutex<HashMap<String, Arc<DlState>>>> = OnceLock::new();
@@ -117,8 +134,63 @@ fn dls() -> &'static Mutex<HashMap<String, Arc<DlState>>> {
 }
 
 /// 批量解析资源接口时可能一次加入几十个任务；
-/// 全局最多同时跑 3 个，其余排队，避免 20×8 条连接把手机拖死。
+/// 全局最多同时跑 DL_MAX_ACTIVE 个（默认 3，可调 1~10），其余排队，避免多任务占满连接把手机拖死。
 static DL_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static DL_MAX_ACTIVE: AtomicUsize = AtomicUsize::new(3);
+
+/// 同时运行的下载任务数上限的硬上限。
+pub const DL_MAX_ACTIVE_LIMIT: usize = 10;
+
+/// 设置同时下载任务数（1~10），对已在排队和新加入的任务立即生效。
+pub fn set_max_active(args: &Value) -> Result<Value, String> {
+    let raw = args["max_active"].as_u64().ok_or("缺少 max_active 参数")?;
+    let v = (raw as usize).clamp(1, DL_MAX_ACTIVE_LIMIT);
+    DL_MAX_ACTIVE.store(v, Ordering::Relaxed);
+    Ok(json!({"ok": true, "max_active": v}))
+}
+
+/// 当前的同时下载任务数上限。
+pub fn max_active() -> usize {
+    DL_MAX_ACTIVE
+        .load(Ordering::Relaxed)
+        .clamp(1, DL_MAX_ACTIVE_LIMIT)
+}
+
+/// 暂停任务：保留分块进度与临时文件，状态最终落到 paused。
+pub fn pause(args: &Value) -> Result<Value, String> {
+    request_cancel(args, false)
+}
+
+/// 停止任务：保留已下载分块，状态最终落到 stopped，可与 paused 区分展示、后续重试。
+pub fn stop(args: &Value) -> Result<Value, String> {
+    request_cancel(args, true)
+}
+
+fn request_cancel(args: &Value, stop: bool) -> Result<Value, String> {
+    let id = args["id"].as_str().ok_or("缺少 id")?;
+    let state = dls()
+        .lock()
+        .unwrap()
+        .get(id)
+        .cloned()
+        .ok_or_else(|| "任务不存在".to_string())?;
+    let cur = state.status.lock().unwrap().clone();
+    // 已结束的任务（完成/失败/暂停/停止）不做任何事，返回当前状态。
+    if matches!(
+        cur.as_str(),
+        "done" | "error" | "paused" | "stopped" | "cancelled"
+    ) {
+        return Ok(json!({"id": id, "status": cur}));
+    }
+    if stop {
+        state.stop_requested.store(true, Ordering::Relaxed);
+    }
+    if let Ok(task) = crate::get_task(id) {
+        task.cancel.store(true, Ordering::Relaxed);
+        task.set_status(if stop { "stopping" } else { "pausing" });
+    }
+    Ok(json!({"id": id, "status": if stop { "stopping" } else { "pausing" }}))
+}
 struct DlRunGuard;
 impl Drop for DlRunGuard {
     fn drop(&mut self) {
@@ -266,6 +338,89 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// 把已写完的临时文件落成正式文件。
+/// 先 rename；若目标已存在且文件系统拒绝覆盖（部分 Android FUSE 行为），
+/// 会把旧同名文件备份成唯一名字后再试；再不行退化为复制 + 删除临时文件，
+/// 避免「进度已 100% 却因为改名失败被判失败」。
+fn finalize_file(data_path: &Path, final_path: &Path, meta_path: &Path) -> Result<PathBuf, String> {
+    let mut dest = final_path.to_path_buf();
+    if dest.is_dir() {
+        if let (Some(dir), Some(fname)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str()))
+        {
+            dest = dir.join(unique_final_name(dir, fname));
+        }
+    }
+    if fs::rename(data_path, &dest).is_err() {
+        if dest.is_file() {
+            if let (Some(dir), Some(fname)) =
+                (dest.parent(), dest.file_name().and_then(|s| s.to_str()))
+            {
+                let backup = dir.join(unique_final_name(dir, fname));
+                if fs::rename(&dest, &backup).is_ok() {
+                    let _ = fs::rename(data_path, &dest);
+                }
+            }
+        }
+        if data_path.exists() {
+            if dest.is_file() {
+                let _ = fs::remove_file(&dest);
+            }
+            fs::copy(data_path, &dest).map_err(|e| format!("复制到最终文件失败: {}", e))?;
+            if let Ok(f) = File::open(&dest) {
+                let _ = f.sync_all();
+            }
+            let _ = fs::remove_file(data_path);
+        }
+    }
+    if !dest.is_file() {
+        return Err("最终文件不存在".into());
+    }
+    let _ = fs::remove_file(meta_path);
+    Ok(dest)
+}
+
+/// 断点续传时若本地分块已全部写完，直接本地收尾，不再依赖网络探测。
+/// 这样即使上次卡在「100% 但改名失败」，重试也能离线把文件落盘。
+fn try_finalize_local(
+    state: &DlState,
+    data_path: &Path,
+    meta_path: &Path,
+    final_path: &Path,
+) -> Option<(u64, PathBuf)> {
+    if !state.resume {
+        return None;
+    }
+    let meta: Value = serde_json::from_str(&fs::read_to_string(meta_path).ok()?).ok()?;
+    if meta["url"].as_str()? != state.url {
+        return None;
+    }
+    let size = meta["size"].as_u64()?;
+    if size == 0 {
+        return None;
+    }
+    let chunks = meta["chunks"].as_array()?;
+    let mut bounds = Vec::with_capacity(chunks.len());
+    let mut done = 0u64;
+    for c in chunks {
+        let s = c["start"].as_u64()?;
+        let e = c["end"].as_u64()?;
+        let len = e.checked_sub(s)?.checked_add(1)?;
+        if c["done"].as_u64().unwrap_or(0) < len {
+            return None;
+        }
+        bounds.push((s, e));
+        done = done.saturating_add(len);
+    }
+    if done < size || validate_coverage(&bounds, size).is_err() {
+        return None;
+    }
+    if data_path.metadata().ok()?.len() < size {
+        return None;
+    }
+    let saved = finalize_file(data_path, final_path, meta_path).ok()?;
+    Some((size, saved))
 }
 
 /// FluxDown 风格的分段不变量：所有分段必须恰好覆盖 [0, size)。
@@ -468,7 +623,7 @@ pub fn add(args: Value) -> Result<Value, String> {
         .unwrap_or_default();
     let retries = args["retries"].as_u64().unwrap_or(2).clamp(0, 10) as u32;
     let resume = args["resume"].as_bool().unwrap_or(false);
-    let block_kb = args["block_kb"].as_u64().unwrap_or(0).clamp(0, 8192) as u32;
+    let block_kb = args["block_kb"].as_u64().unwrap_or(512).clamp(0, 8192) as u32;
     let (bind_ip, bind_if) = parse_bind(args["bind"].as_str().unwrap_or(""));
     let ip_mode = args["ip_mode"].as_str().unwrap_or("auto").to_string();
     let dns_mode = args["dns_mode"].as_str().unwrap_or("all").to_string();
@@ -528,6 +683,7 @@ pub fn add(args: Value) -> Result<Value, String> {
         last_modified: Mutex::new(None),
         target_key: target_key.clone(),
         delete_on_exit: AtomicBool::new(false),
+        stop_requested: AtomicBool::new(false),
     });
     dls().lock().unwrap().insert(id.clone(), state.clone());
 
@@ -549,6 +705,27 @@ pub fn add(args: Value) -> Result<Value, String> {
         )
     });
     Ok(json!({"task_id": task_id, "id": id, "name": name}))
+}
+
+/// 探测类请求的轻量重试：移动网络切换或空闲连接被中断时避免整任务直接失败。
+fn send_with_retry(
+    req: &Req,
+    cache: &ResolveCache,
+    attempts: u32,
+) -> Result<crate::http::Response, String> {
+    let mut last = String::new();
+    for i in 0..attempts.max(1) {
+        match send(req, cache) {
+            Ok(r) => return Ok(r),
+            Err(e) => {
+                last = e;
+                if i + 1 < attempts {
+                    thread::sleep(Duration::from_millis(150 * (i + 1) as u64));
+                }
+            }
+        }
+    }
+    Err(last)
 }
 
 fn build_req(method: &str, url: &str, headers: &[(String, String)]) -> Req {
@@ -671,13 +848,37 @@ fn run(
         data: state.data_path.lock().unwrap().clone(),
         meta: state.meta_path.lock().unwrap().clone(),
     };
-    while DL_ACTIVE.fetch_add(1, Ordering::Relaxed) >= 3 {
-        DL_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+    // 排队等待空位：上限可随时由设置页调整，阻塞中的任务重新读取后即可启动。
+    loop {
         if task.cancel.load(Ordering::Relaxed) {
-            task.finish("cancelled", json!({"reason": "排队时取消"}));
+            let st = cancel_status(state.stop_requested.load(Ordering::Relaxed));
+            *state.status.lock().unwrap() = st.into();
+            task.finish(st, json!({"reason": "排队时取消"}));
             return;
         }
-        thread::sleep(Duration::from_millis(350));
+        let cur = DL_ACTIVE.load(Ordering::Relaxed);
+        if cur < max_active()
+            && DL_ACTIVE
+                .compare_exchange(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            break;
+        }
+        {
+            let mut st = state.status.lock().unwrap();
+            if st.as_str() == "probing" {
+                *st = "queued".into();
+                task.emit(json!({"type": "state", "status": "queued"}));
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    {
+        let mut st = state.status.lock().unwrap();
+        if st.as_str() == "queued" {
+            *st = "probing".into();
+            task.emit(json!({"type": "state", "status": "probing"}));
+        }
     }
     let _run_guard = DlRunGuard;
     let cache = Arc::new(
@@ -686,6 +887,21 @@ fn run(
     let data_path = state.data_path.lock().unwrap().clone();
     let meta_path = state.meta_path.lock().unwrap().clone();
     let final_path = state.final_path.lock().unwrap().clone();
+    // 本地分块已完整时直接收尾（重试「100% 但保存失败」无需再联网探测）。
+    if let Some((size, saved)) = try_finalize_local(&state, &data_path, &meta_path, &final_path) {
+        if saved != final_path {
+            *state.final_path.lock().unwrap() = saved.clone();
+        }
+        state.size.store(size, Ordering::Relaxed);
+        state.done.store(size, Ordering::Relaxed);
+        *state.status.lock().unwrap() = "done".into();
+        task.emit(json!({"type": "done", "path": saved.to_string_lossy(), "size": size}));
+        task.finish(
+            "done",
+            json!({"path": saved.to_string_lossy(), "size": size, "name": state.name, "resumed": true}),
+        );
+        return;
+    }
     // 流式清单：HLS / DASH 直接解析清单、下载分片并顺序拼接。
     let is_hls = is_hls_url(&state.url);
     let is_dash = is_dash_url(&state.url);
@@ -707,7 +923,7 @@ fn run(
         let mut head = build_req("HEAD", u, &headers);
         head.bind_ip = bind_ip;
         head.bind_if = bind_if.clone();
-        match send(&head, &cache) {
+        match send_with_retry(&head, &cache, 3) {
             Ok(r) => {
                 if r.status == 200 {
                     probe_url = u.clone();
@@ -740,7 +956,7 @@ fn run(
         req.bind_ip = bind_ip;
         req.bind_if = bind_if.clone();
         req.headers.push(("Range".into(), "bytes=0-0".into()));
-        match send(&req, &cache) {
+        match send_with_retry(&req, &cache, 3) {
             Ok(r) => {
                 if r.status == 206 {
                     supports_range = true;
@@ -762,6 +978,10 @@ fn run(
                 }
             }
             Err(e) => {
+                if task.is_cancelled() {
+                    finish_cancelled(&state, &task, json!({"reason": "探测阶段取消"}));
+                    return;
+                }
                 *state.error.lock().unwrap() = Some(format!("{} / {}", head_err, e));
                 *state.status.lock().unwrap() = "error".into();
                 task.emit(json!({"type": "error", "message": e}));
@@ -769,6 +989,10 @@ fn run(
                 return;
             }
         }
+    }
+    if size == 0 && task.is_cancelled() {
+        finish_cancelled(&state, &task, json!({"reason": "探测阶段取消"}));
+        return;
     }
     if size == 0 {
         let msg = "服务器未返回文件大小，无法分段下载".to_string();
@@ -809,7 +1033,7 @@ fn run(
         })).collect::<Vec<_>>()
     }));
 
-    // 2) 分段（默认 6 倍连接数的动态队列）
+    // 2) 分段（默认 512KB：8 线程下每任务约 4MB 在途，断开重传代价小且请求数适中）
     let target_chunks = (connections * 6).max(1) as u64;
     let auto_chunk = size.div_ceil(target_chunks).max(1 << 20);
     let mut chunk_size = if block_kb > 0 {
@@ -1042,11 +1266,12 @@ fn run(
                     &split_guard,
                 );
                 match r {
-                    Err(e) if extra < 3 && !cancel.load(Ordering::Relaxed) => {
+                    Err(e) if extra < 4 && !cancel.load(Ordering::Relaxed) => {
                         extra += 1;
                         stat.errs.fetch_add(1, Ordering::Relaxed);
                         *stat.last_error.lock().unwrap() = e;
-                        thread::sleep(Duration::from_millis(250));
+                        // 退避逐步拉长，给移动网络切换/恢复留出时间。
+                        thread::sleep(Duration::from_millis(300 * extra as u64));
                     }
                     other => break other,
                 }
@@ -1310,22 +1535,33 @@ fn run(
     state.done.store(done, Ordering::Relaxed);
     let coverage_ok = validate_coverage(&bounds, size).is_ok();
     if (finished || done >= size) && all_complete && coverage_ok {
+        *state.status.lock().unwrap() = "finalizing".into();
+        task.emit(json!({"type": "state", "status": "finalizing"}));
         let _ = file.sync_all();
         drop(file);
-        if fs::rename(&data_path, &final_path).is_ok() {
-            let _ = fs::remove_file(&meta_path);
-            *state.status.lock().unwrap() = "done".into();
-            task.emit(json!({"type": "done", "path": final_path.to_string_lossy(), "size": size}));
-            task.finish(
-                "done",
-                json!({"path": final_path.to_string_lossy(), "size": size, "name": state.name}),
-            );
-            return;
+        match finalize_file(&data_path, &final_path, &meta_path) {
+            Ok(saved) => {
+                if saved != final_path {
+                    *state.final_path.lock().unwrap() = saved.clone();
+                }
+                *state.status.lock().unwrap() = "done".into();
+                task.emit(json!({"type": "done", "path": saved.to_string_lossy(), "size": size}));
+                task.finish(
+                    "done",
+                    json!({"path": saved.to_string_lossy(), "size": size, "name": state.name}),
+                );
+            }
+            Err(e) => {
+                let msg = format!(
+                    "下载已完成但保存文件失败：{}（临时文件已保留，可点击重试）",
+                    e
+                );
+                *state.error.lock().unwrap() = Some(msg.clone());
+                *state.status.lock().unwrap() = "error".into();
+                task.emit(json!({"type": "error", "message": msg}));
+                task.finish("error", json!({"error": msg, "done": done, "size": size}));
+            }
         }
-        let msg = "文件重命名失败".to_string();
-        *state.error.lock().unwrap() = Some(msg.clone());
-        *state.status.lock().unwrap() = "error".into();
-        task.finish("error", json!({"error": msg}));
         return;
     }
     // 走到这里说明还有分块没写完，或分段覆盖校验失败：保留临时文件和元数据。
@@ -1333,9 +1569,9 @@ fn run(
     let final_done_vec = chunk_done.lock().unwrap();
     let _ = save_meta(&meta_path, &state, size, &final_done_vec, &bounds);
     if stopped {
-        *state.status.lock().unwrap() = "paused".into();
-        task.finish(
-            "paused",
+        finish_cancelled(
+            &state,
+            &task,
             json!({"done": done, "size": size, "path": data_path.to_string_lossy()}),
         );
         return;
@@ -1933,6 +2169,10 @@ fn run_manifest(
     let parts = match parts {
         Ok(p) => p,
         Err(e) => {
+            if task.is_cancelled() {
+                finish_cancelled(&state, &task, json!({"reason": "解析清单时取消"}));
+                return;
+            }
             *state.error.lock().unwrap() = Some(e.clone());
             *state.status.lock().unwrap() = "error".into();
             task.emit(json!({"type":"error","message":e}));
@@ -2085,30 +2325,41 @@ fn run_manifest(
     }
     let cancelled = task.is_cancelled();
     if cancelled {
-        *state.status.lock().unwrap() = "paused".into();
-        task.finish("paused", json!({"done": total_bytes, "parts": done_parts}));
+        finish_cancelled(
+            &state,
+            &task,
+            json!({"done": total_bytes, "parts": done_parts}),
+        );
         return;
     }
+    *state.status.lock().unwrap() = "finalizing".into();
+    task.emit(json!({"type": "state", "status": "finalizing"}));
     let _ = file.sync_all();
     drop(file);
-    if fs::rename(&data_path, &final_path).is_ok() {
-        let _ = fs::remove_file(&meta_path);
-        state.size.store(total_bytes, Ordering::Relaxed);
-        state.done.store(total_bytes, Ordering::Relaxed);
-        *state.status.lock().unwrap() = "done".into();
-        task.emit(json!({"type":"done","path":final_path.to_string_lossy(),"size":total_bytes,"parts":total_parts}));
-        task.finish(
-            "done",
-            json!({
-                "path": final_path.to_string_lossy(), "size": total_bytes,
-                "name": state.name, "parts": total_parts, "kind": if hls {"hls"} else {"dash"}
-            }),
-        );
-    } else {
-        let msg = "文件重命名失败".to_string();
-        *state.error.lock().unwrap() = Some(msg.clone());
-        *state.status.lock().unwrap() = "error".into();
-        task.finish("error", json!({"error":msg}));
+    match finalize_file(&data_path, &final_path, &meta_path) {
+        Ok(saved) => {
+            if saved != final_path {
+                *state.final_path.lock().unwrap() = saved.clone();
+            }
+            state.size.store(total_bytes, Ordering::Relaxed);
+            state.done.store(total_bytes, Ordering::Relaxed);
+            *state.status.lock().unwrap() = "done".into();
+            task.emit(json!({"type":"done","path":saved.to_string_lossy(),"size":total_bytes,"parts":total_parts}));
+            task.finish(
+                "done",
+                json!({
+                    "path": saved.to_string_lossy(), "size": total_bytes,
+                    "name": state.name, "parts": total_parts, "kind": if hls {"hls"} else {"dash"}
+                }),
+            );
+        }
+        Err(e) => {
+            let msg = format!("下载已完成但保存文件失败：{}（可点击重试）", e);
+            *state.error.lock().unwrap() = Some(msg.clone());
+            *state.status.lock().unwrap() = "error".into();
+            task.emit(json!({"type": "error", "message": msg}));
+            task.finish("error", json!({"error": msg}));
+        }
     }
 }
 
@@ -2246,7 +2497,6 @@ fn download_chunk(
     *worker.dns_pref.lock().unwrap() = pref;
     // 同一台 DNS 下的第几条线程，决定组内从哪个节点开始轮。
     let rank = worker_idx / dns_used.len().max(1);
-    let mut resp = None;
     for attempt in 0..=retries {
         let entry = &pool[pool_pick(pool, pref, rank, attempt as usize)];
         let mut req = build_req("GET", &entry.url, headers);
@@ -2270,106 +2520,123 @@ fn download_chunk(
         *worker.ip.lock().unwrap() = entry.ip.clone();
         *worker.dns.lock().unwrap() = entry.dns.clone();
         *worker.cdn.lock().unwrap() = entry.url.clone();
-        match send(&req, cache) {
-            Ok(r) => {
-                if r.status == 403 || r.status == 429 {
-                    // 服务器拒绝多连接：下调并发上限，避免继续触发风控。
-                    loop {
-                        let v = conn_cap.load(Ordering::Relaxed);
-                        let next = (v / 2).max(1);
-                        if conn_cap
-                            .compare_exchange(v, next, Ordering::Relaxed, Ordering::Relaxed)
-                            .is_ok()
-                        {
-                            break;
-                        }
-                    }
+        let mut resp = match send(&req, cache) {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("{} ({})", e, entry.url);
+                if attempt < retries {
+                    thread::sleep(Duration::from_millis(120 + 180 * attempt as u64));
                 }
-                if supports_range && r.status == 206 {
-                    if let Some(cr) = r.header("content-range") {
-                        let expected = start + offset;
-                        let got = cr
-                            .split_whitespace()
-                            .nth(1)
-                            .and_then(|v| v.split('-').next())
-                            .and_then(|v| v.parse::<u64>().ok());
-                        if got != Some(expected) {
-                            last_err = format!("Range 起点不符: {} ({})", cr, entry.url);
-                            continue;
-                        }
-                    }
-                }
-                if (!supports_range && r.status == 200) || (supports_range && r.status == 206) {
-                    resp = Some(r);
+                continue;
+            }
+        };
+        if resp.status == 403 || resp.status == 429 {
+            // 服务器拒绝多连接：下调并发上限，避免继续触发风控。
+            loop {
+                let v = conn_cap.load(Ordering::Relaxed);
+                let next = (v / 2).max(1);
+                if conn_cap
+                    .compare_exchange(v, next, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+                {
                     break;
                 }
-                last_err = format!("HTTP {} ({})", r.status, entry.url);
             }
-            Err(e) => last_err = format!("{} ({})", e, entry.url),
         }
-    }
-    let mut resp = resp.ok_or(last_err)?;
-    if supports_range && resp.status != 206 {
-        return Err(format!("服务器未按 Range 返回: HTTP {}", resp.status));
-    }
-    if !supports_range && resp.status != 200 {
-        return Err(format!("HTTP {}", resp.status));
-    }
-    loop {
-        if cancel.load(Ordering::Relaxed) {
+        if supports_range && resp.status == 206 {
+            if let Some(cr) = resp.header("content-range") {
+                let expected = start + offset;
+                let got = cr
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.split('-').next())
+                    .and_then(|v| v.parse::<u64>().ok());
+                if got != Some(expected) {
+                    last_err = format!("Range 起点不符: {} ({})", cr, entry.url);
+                    continue;
+                }
+            }
+        }
+        if !((!supports_range && resp.status == 200) || (supports_range && resp.status == 206)) {
+            last_err = format!("HTTP {} ({})", resp.status, entry.url);
+            if attempt < retries {
+                thread::sleep(Duration::from_millis(120 + 180 * attempt as u64));
+            }
+            continue;
+        }
+        // 读取响应体。移动网络下连接可能被中途 abort（os error 103）：
+        // Range 模式保留已写入的 offset，下一轮尝试自动换新连接并从断点续传。
+        let mut body_err: Option<String> = None;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let cap = end.min(limit.load(Ordering::Relaxed));
+            let remain = cap.saturating_sub(start + offset) + 1;
+            if remain == 0 || start + offset > cap {
+                break;
+            }
+            let read_len = remain.min(buf.len() as u64) as usize;
+            let n = match resp.reader.read(&mut buf[..read_len]) {
+                Ok(n) => n,
+                Err(e) => {
+                    body_err = Some(e.to_string());
+                    break;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            // 取消后不再写入，避免旧任务在暂停/继续切换时与新任务竞争。
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            // 与 supervisor 的拆分互斥：取上界、裁剪、落盘在锁内完成，
+            // 保证拆分后的新分段区间绝不会被旧线程越界写入或重复计数。
+            let allowed = {
+                let _sg = split_guard.lock().unwrap();
+                let cap_now = end.min(limit.load(Ordering::Relaxed));
+                let allowed = (cap_now.saturating_sub(start + offset) + 1).min(n as u64) as usize;
+                if allowed == 0 {
+                    0
+                } else {
+                    let write_at = start + offset;
+                    file.write_at(&buf[..allowed], write_at)
+                        .map_err(|e| e.to_string())?;
+                    offset += allowed as u64;
+                    chunk_done.store(offset, Ordering::Relaxed);
+                    worker.bytes.fetch_add(allowed as u64, Ordering::Relaxed);
+                    allowed
+                }
+            };
+            if allowed == 0 || allowed < n {
+                break;
+            }
+        }
+        if let Some(e) = body_err {
+            last_err = format!("{} ({})", e, entry.url);
+            if !supports_range {
+                return Err(last_err);
+            }
+            if attempt < retries {
+                thread::sleep(Duration::from_millis(150 + 250 * attempt as u64));
+            }
+            continue;
+        }
+        let final_end = end.min(limit.load(Ordering::Relaxed));
+        let expected = final_end.saturating_sub(start) + 1;
+        if offset >= expected {
             return Ok(());
         }
-        let cap = end.min(limit.load(Ordering::Relaxed));
-        let remain = cap.saturating_sub(start + offset) + 1;
-        if remain == 0 || start + offset > cap {
-            break;
+        last_err = format!("分段未完成 {}/{} ({})", offset, expected, entry.url);
+        if !supports_range {
+            return Err(last_err);
         }
-        let read_len = remain.min(buf.len() as u64) as usize;
-        let n = match resp.reader.read(&mut buf[..read_len]) {
-            Ok(n) => n,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                return Err(e.to_string());
-            }
-            Err(e) => return Err(e.to_string()),
-        };
-        if n == 0 {
-            break;
-        }
-        // 取消后不再写入，避免旧任务在暂停/继续切换时与新任务竞争。
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // 与 supervisor 的拆分互斥：取上界、裁剪、落盘在锁内完成，
-        // 保证拆分后的新分段区间绝不会被旧线程越界写入或重复计数。
-        let allowed = {
-            let _sg = split_guard.lock().unwrap();
-            let cap_now = end.min(limit.load(Ordering::Relaxed));
-            let allowed = (cap_now.saturating_sub(start + offset) + 1).min(n as u64) as usize;
-            if allowed == 0 {
-                0
-            } else {
-                let write_at = start + offset;
-                file.write_at(&buf[..allowed], write_at)
-                    .map_err(|e| e.to_string())?;
-                offset += allowed as u64;
-                chunk_done.store(offset, Ordering::Relaxed);
-                worker.bytes.fetch_add(allowed as u64, Ordering::Relaxed);
-                allowed
-            }
-        };
-        if allowed == 0 || allowed < n {
-            break;
+        if attempt < retries {
+            thread::sleep(Duration::from_millis(120 + 180 * attempt as u64));
         }
     }
-    let final_end = end.min(limit.load(Ordering::Relaxed));
-    let expected = final_end.saturating_sub(start) + 1;
-    if offset < expected {
-        return Err(format!("分段未完成 {}/{}", offset, expected));
-    }
-    Ok(())
+    Err(last_err)
 }
 
 pub fn list() -> Value {
@@ -2588,21 +2855,24 @@ pub fn scan(args: &Value) -> Value {
                     return false;
                 }
                 let st = s.status.lock().unwrap().clone();
-                st == "running" || st == "probing"
+                matches!(st.as_str(), "running" | "probing" | "queued" | "finalizing")
             });
             if !busy && done >= size {
                 let disk_len = data_path.metadata().map(|m| m.len()).unwrap_or(0);
                 if disk_len >= size {
                     let final_name = unique_final_name(Path::new(dir), &name);
                     let final_path = Path::new(dir).join(&final_name);
-                    if fs::rename(&data_path, &final_path).is_ok() {
-                        let _ = fs::remove_file(&path);
+                    if let Ok(saved) = finalize_file(&data_path, &final_path, &path) {
+                        let saved_name = saved
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or(final_name);
                         items.push(json!({
                             "id": format!("local:{}", path.to_string_lossy()),
                             "url": url,
-                            "name": final_name,
+                            "name": saved_name,
                             "dir": dir,
-                            "path": final_path.to_string_lossy(),
+                            "path": saved.to_string_lossy(),
                             "size": size,
                             "done": size,
                             "mbps": 0,
@@ -2708,7 +2978,7 @@ pub fn delete(args: &Value) -> Result<Value, String> {
             state.delete_on_exit.store(true, Ordering::Relaxed);
             let terminal = matches!(
                 state.status.lock().unwrap().as_str(),
-                "done" | "error" | "paused" | "cancelled"
+                "done" | "error" | "paused" | "stopped" | "cancelled"
             );
             if terminal {
                 let _ = fs::remove_file(state.data_path.lock().unwrap().clone());
@@ -2925,5 +3195,191 @@ mod tests {
     fn stat_rejects_path_traversal() {
         let out = stat(&json!({"dir": "/tmp", "name": "../etc/passwd"}));
         assert_eq!(out["exists"], false);
+    }
+
+    #[test]
+    fn finalize_file_moves_temp_and_removes_meta() {
+        let dir = std::env::temp_dir().join(format!("netpulse-fin-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let data = dir.join(".a.bin.0123456789abcdef.pmdown");
+        let meta = dir.join(".a.bin.0123456789abcdef.pmdown.json");
+        let final_path = dir.join("a.bin");
+        fs::write(&data, b"hello-final").unwrap();
+        fs::write(&meta, b"{}").unwrap();
+        let saved = finalize_file(&data, &final_path, &meta).unwrap();
+        assert_eq!(saved, final_path);
+        assert_eq!(fs::read(&final_path).unwrap(), b"hello-final");
+        assert!(!data.exists());
+        assert!(!meta.exists());
+
+        // 目标被目录占用时改用唯一文件名，不丢数据。
+        let data2 = dir.join(".b.bin.0123456789abcdef.pmdown");
+        let meta2 = dir.join(".b.bin.0123456789abcdef.pmdown.json");
+        fs::write(&data2, b"other").unwrap();
+        fs::write(&meta2, b"{}").unwrap();
+        fs::create_dir_all(dir.join("b.bin")).unwrap();
+        let saved2 = finalize_file(&data2, &dir.join("b.bin"), &meta2).unwrap();
+        assert_ne!(saved2, dir.join("b.bin"));
+        assert_eq!(fs::read(&saved2).unwrap(), b"other");
+        assert!(!data2.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_status_distinguishes_pause_and_stop() {
+        assert_eq!(cancel_status(false), "paused");
+        assert_eq!(cancel_status(true), "stopped");
+        assert!(pause(&json!({})).is_err());
+        assert!(stop(&json!({"id": "not-exist"})).is_err());
+    }
+
+    #[test]
+    fn pause_and_stop_keep_distinct_states() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_thread = stop_srv.clone();
+        let total: u64 = 8 * 1024 * 1024;
+        let srv = thread::spawn(move || {
+            while !stop_srv_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut writer = stream;
+                            let mut first = String::new();
+                            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut range: Option<(u64, u64)> = None;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0
+                                    || line == "\r\n"
+                                    || line == "\n"
+                                {
+                                    break;
+                                }
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                                {
+                                    let v = v.trim();
+                                    if let Some((a, b)) = v.split_once('-') {
+                                        if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>())
+                                        {
+                                            range = Some((a, b));
+                                        }
+                                    }
+                                }
+                            }
+                            if first.starts_with("HEAD ") {
+                                let _ = write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", total);
+                                let _ = writer.flush();
+                                return;
+                            }
+                            let (start, end) = range.unwrap_or((0, total - 1));
+                            let end = end.min(total - 1);
+                            let len = end.saturating_sub(start) + 1;
+                            let _ = write!(writer, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", start, end, total, len);
+                            let mut left = len;
+                            let block = vec![9u8; 8192];
+                            while left > 0 {
+                                let n = left.min(block.len() as u64) as usize;
+                                if writer.write_all(&block[..n]).is_err() {
+                                    break;
+                                }
+                                left -= n as u64;
+                                thread::sleep(Duration::from_millis(8));
+                            }
+                            let _ = writer.flush();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("netpulse-ctl-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let start_task = |name: &str| {
+            add(json!({
+                "url": format!("http://{}/big.bin", addr),
+                "dir": dir.to_string_lossy(),
+                "name": name,
+                "connections": 1,
+                "block_kb": 64,
+                "retries": 1,
+            }))
+            .unwrap()["task_id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let wait_status = |id: &str, want: &[&str]| {
+            for _ in 0..150 {
+                let s = detail(&json!({"id": id})).unwrap()["status"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if want.contains(&s.as_str()) {
+                    return s;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+            detail(&json!({"id": id})).unwrap()["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string()
+        };
+
+        // 暂停：running/probing -> paused
+        let id1 = start_task("pause.bin");
+        let _ = wait_status(&id1, &["running", "downloading"]);
+        thread::sleep(Duration::from_millis(80));
+        pause(&json!({"id": id1})).unwrap();
+        assert_eq!(
+            wait_status(&id1, &["paused", "error", "done", "stopped"]),
+            "paused"
+        );
+        // 已暂停任务再次开始前的状态可被 stop 幂等保留
+        assert_eq!(stop(&json!({"id": id1})).unwrap()["status"], "paused");
+        let _ = delete(&json!({"id": id1, "delete_files": true}));
+
+        // 停止：running -> stopped，且与 paused 区分
+        let id2 = start_task("stop.bin");
+        let _ = wait_status(&id2, &["running", "downloading"]);
+        thread::sleep(Duration::from_millis(80));
+        stop(&json!({"id": id2})).unwrap();
+        assert_eq!(
+            wait_status(&id2, &["stopped", "error", "done", "paused"]),
+            "stopped"
+        );
+        let _ = delete(&json!({"id": id2, "delete_files": true}));
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_active_setting_clamps_and_applies() {
+        assert_eq!(max_active(), 3);
+        let r = set_max_active(&json!({"max_active": 99})).unwrap();
+        assert_eq!(r["max_active"], 10);
+        assert_eq!(max_active(), 10);
+        let _ = set_max_active(&json!({"max_active": 0})).unwrap();
+        assert_eq!(max_active(), 1);
+        let _ = set_max_active(&json!({"max_active": 3})).unwrap();
+        assert_eq!(max_active(), 3);
+        assert!(set_max_active(&json!({})).is_err());
     }
 }

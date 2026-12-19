@@ -65,7 +65,7 @@ class _DownloadDetailPageState extends State<DownloadDetailPage> {
           _error = null;
         });
         final s = d['status']?.toString();
-        if (s == 'done' || s == 'error' || s == 'paused') {
+        if (s == 'done' || s == 'error' || s == 'paused' || s == 'stopped' || s == 'cancelled') {
           _timer?.cancel();
           _timer = null;
         }
@@ -130,6 +130,11 @@ class _DownloadDetailPageState extends State<DownloadDetailPage> {
     final statusLabel = switch (status) {
       'done' => '已完成',
       'paused' => '已暂停',
+      'stopped' => '已停止',
+      'pausing' => '暂停中',
+      'stopping' => '停止中',
+      'finalizing' => '整理中',
+      'queued' => '排队中',
       'error' => '失败',
       'probing' => '解析 CDN…',
       'running' => '下载中',
@@ -138,7 +143,7 @@ class _DownloadDetailPageState extends State<DownloadDetailPage> {
     final statusColor = switch (status) {
       'done' => pm.ok,
       'error' => pm.warn,
-      'paused' => pm.muted,
+      'paused' || 'stopped' => pm.muted,
       _ => scheme.primary,
     };
     final workers = (d?['workers'] as List? ?? const []).whereType<Map>().toList();

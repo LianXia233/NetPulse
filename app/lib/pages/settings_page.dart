@@ -203,7 +203,7 @@ class SettingsPage extends StatelessWidget {
                       _Row(
                         icon: Icons.tune_rounded,
                         title: '默认下载参数',
-                        subtitle: '${store.downloadConnections} 线程 · ${store.downloadBlockKb ~/ 1024} MB 分片 · 重试 ${store.downloadRetries}',
+                        subtitle: '同时 ${store.downloadMaxTasks} 任务 · ${store.downloadConnections} 线程 · ${store.downloadBlockKb < 1024 ? '${store.downloadBlockKb} KB' : '${(store.downloadBlockKb / 1024).toStringAsFixed(store.downloadBlockKb % 1024 == 0 ? 0 : 1)} MB'} 分片 · 重试 ${store.downloadRetries}',
                         onTap: () => HomeNavScope.jump(context, 3),
                       ),
                       Divider(height: 1, color: pm.inset),

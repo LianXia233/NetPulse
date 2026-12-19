@@ -92,7 +92,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
           'headers': item['headers'] ?? const {},
           'dns': item['dns'] ?? const [],
           'connections': item['connections'] ?? 8,
-          'block_kb': item['block_kb'] ?? 1024,
+          'block_kb': item['block_kb'] ?? 512,
           'retries': item['retries'] ?? 2,
           'created': old?['created'] ?? now.toIso8601String(),
         }, persist: false);
@@ -161,7 +161,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
       final item = e.value;
       if (item['live'] != true) {
         final st = item['status']?.toString() ?? 'paused';
-        if (st == 'running' || st == 'probing' || st == 'downloading') {
+        if (st == 'running' || st == 'probing' || st == 'downloading' || st == 'queued' || st == 'pausing' || st == 'stopping' || st == 'finalizing') {
           item['status'] = 'paused';
         }
         item['recovered'] = true;
@@ -170,8 +170,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
     }
     final out = map.values.toList();
     int rank(Map<String, dynamic> x) => switch (x['status']?.toString()) {
-          'running' || 'probing' => 0,
-          'paused' => 1,
+          'running' || 'probing' || 'queued' => 0,
+          'paused' || 'stopped' => 1,
           'error' => 2,
           _ => 3,
         };
@@ -218,6 +218,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
             final status = (d['data'] as Map?)?['status']?.toString() ?? '';
             if (d['ok'] != true ||
                 status == 'paused' ||
+                status == 'stopped' ||
                 status == 'error' ||
                 status == 'done' ||
                 status == 'cancelled') {
@@ -252,12 +253,41 @@ class _DownloadsPageState extends State<DownloadsPage> {
       _lastPersist = DateTime.now();
       _loading = false;
       await _refresh();
-      if (mounted) pmToast(context, '已继续，分块进度会自动接管');
+      if (mounted) pmToast(context, '已开始，分块进度会自动接管');
       return id;
     } catch (e) {
       if (mounted) pmToast(context, '继续下载失败：$e');
       return null;
     }
+  }
+
+  /// 任务控制：暂停 / 停止 作用于核心任务；开始 / 重试 复用断点续传流程创建新任务。
+  Future<void> _control(Map<String, dynamic> item, String action) async {
+    if (action == 'start' || action == 'retry') {
+      await _resume(item);
+      return;
+    }
+    final store = AppScope.of(context);
+    final id = item['id']?.toString() ?? '';
+    final target = action == 'stop' ? 'stopped' : 'paused';
+    if (item['live'] == true && id.isNotEmpty) {
+      final cmd = action == 'stop' ? 'dl_stop' : 'dl_pause';
+      try {
+        final r = await Core.callAsync(cmd, {'id': id});
+        if (r['ok'] != true) {
+          if (mounted) pmToast(context, r['error']?.toString() ?? '操作失败');
+          return;
+        }
+      } catch (e) {
+        if (mounted) pmToast(context, '操作失败：$e');
+        return;
+      }
+    }
+    // 先落本地状态让界面即时反馈，稍后刷新会用核心任务状态校正。
+    store.upsertDownloadRecord({...item, 'status': target}, persist: true);
+    _lastPersist = DateTime.now();
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    if (mounted) await _refresh();
   }
 
   void _openDetail(Map<String, dynamic> item) {
@@ -352,6 +382,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
     final bind = TextEditingController(text: store.downloadBind);
     var ipMode = store.downloadIpMode;
     var dnsMode = store.downloadDnsMode;
+    var maxTasks = store.downloadMaxTasks.toDouble();
     var connections = store.downloadConnections.toDouble();
     var blockKb = store.downloadBlockKb.toDouble();
     var retries = store.downloadRetries.toDouble();
@@ -370,6 +401,24 @@ class _DownloadsPageState extends State<DownloadsPage> {
                 style: context.text.bodySmall?.copyWith(color: pm.muted),
               ),
               const SizedBox(height: 12),
+              Text('任务调度', style: context.text.titleSmall),
+              const SizedBox(height: 2),
+              PmSliderRow(
+                label: '同时下载任务数',
+                value: maxTasks,
+                min: 1,
+                max: 10,
+                divisions: 9,
+                display: (v) => '${v.toStringAsFixed(0)} 个',
+                onChanged: (v) => setSheet(() => maxTasks = v),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '超出数量的任务会自动排队，等待前面的任务完成或暂停后依次开始。',
+                  style: context.text.bodySmall?.copyWith(color: pm.muted, height: 1.4),
+                ),
+              ),
               Text('传输调优', style: context.text.titleSmall),
               const SizedBox(height: 2),
               PmSliderRow(
@@ -387,7 +436,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
                 min: 64,
                 max: 8192,
                 divisions: 127,
-                display: (v) => '${(v / 1024).toStringAsFixed(v < 1024 ? 2 : 1)} MB',
+                display: (v) => v < 1024 ? '${v.round()} KB' : '${(v / 1024).toStringAsFixed(1)} MB',
                 onChanged: (v) => setSheet(() => blockKb = v),
               ),
               PmSliderRow(
@@ -464,6 +513,7 @@ class _DownloadsPageState extends State<DownloadsPage> {
                 label: '保存默认值',
                 icon: Icons.check_rounded,
                 onPressed: () {
+                  store.setDownloadMaxTasks(maxTasks.round());
                   store.setDownloadConnections(connections.round());
                   store.setDownloadBlockKb(blockKb.round());
                   store.setDownloadRetries(retries.round());
@@ -559,9 +609,8 @@ class _DownloadsPageState extends State<DownloadsPage> {
                       padding: const EdgeInsets.only(bottom: 10),
                       child: _DownloadTile(
                         item: item,
-                        onChanged: _refresh,
                         onOpen: () => _openDetail(item),
-                        onResume: () => _resume(item),
+                        onControl: (action) => _control(item, action),
                         onDelete: () => _confirmDelete(item),
                         accent: scheme.primary,
                       ),
@@ -595,17 +644,15 @@ class _DownloadsPageState extends State<DownloadsPage> {
 class _DownloadTile extends StatelessWidget {
   const _DownloadTile({
     required this.item,
-    required this.onChanged,
     required this.onOpen,
-    required this.onResume,
+    required this.onControl,
     required this.onDelete,
     required this.accent,
   });
 
   final Map<String, dynamic> item;
-  final VoidCallback onChanged;
   final VoidCallback onOpen;
-  final Future<String?> Function() onResume;
+  final Future<void> Function(String action) onControl;
   final Future<void> Function() onDelete;
   final Color accent;
 
@@ -619,17 +666,22 @@ class _DownloadTile extends StatelessWidget {
     final statusLabel = switch (status) {
       'done' => '已完成',
       'paused' => '已暂停',
+      'stopped' => '已停止',
       'error' => '失败',
+      'queued' => '排队中',
+      'pausing' => '暂停中',
+      'stopping' => '停止中',
+      'finalizing' => '整理中',
       'probing' => '探测中',
       _ => '下载中',
     };
     final statusColor = switch (status) {
       'done' => pm.ok,
       'error' => pm.warn,
-      'paused' => pm.muted,
+      'paused' || 'stopped' => pm.muted,
+      'queued' => pm.series2,
       _ => accent,
     };
-    final id = item['id']?.toString() ?? '';
     final speed = (item['mbps'] as num? ?? 0).toDouble();
     final mirrors = (item['mirrors'] as List? ?? const []).length;
     final dnsCount = (item['dns'] as List? ?? const []).length;
@@ -716,30 +768,52 @@ class _DownloadTile extends StatelessWidget {
                 '${(pct * 100).toStringAsFixed(pct >= 1 ? 0 : 1)}%',
                 style: context.text.bodySmall?.copyWith(color: pm.muted, fontSize: 11),
               ),
-              const Spacer(),
-              if (status != 'done') ...[
-                if (status == 'paused' || (item['recovered'] == true && status != 'done'))
-                  _MiniAction(
-                    label: '继续',
-                    icon: Icons.play_arrow_rounded,
-                    onTap: () { onResume(); },
-                  )
-                else if (status == 'running' || status == 'probing' || status == 'downloading')
-                  _MiniAction(
-                    label: '暂停',
-                    icon: Icons.pause_rounded,
-                    onTap: () {
-                      Core.i.cancel(id);
-                      onChanged();
-                    },
-                  ),
-                const SizedBox(width: 6),
-              ],
-              _MiniAction(
-                label: '删除',
-                icon: Icons.delete_outline_rounded,
-                danger: true,
-                onTap: () { onDelete(); },
+              const SizedBox(width: 8),
+              Expanded(
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if (status == 'queued' ||
+                        status == 'probing' ||
+                        status == 'running' ||
+                        status == 'downloading' ||
+                        status == 'pausing' ||
+                        status == 'stopping' ||
+                        status == 'finalizing') ...[
+                      if (status != 'pausing' && status != 'stopping' && status != 'finalizing') ...[
+                        _MiniAction(
+                          label: '暂停',
+                          icon: Icons.pause_rounded,
+                          onTap: () { onControl('pause'); },
+                        ),
+                        _MiniAction(
+                          label: '停止',
+                          icon: Icons.stop_rounded,
+                          onTap: () { onControl('stop'); },
+                        ),
+                      ],
+                    ] else if (status == 'paused' || status == 'stopped')
+                      _MiniAction(
+                        label: '开始',
+                        icon: Icons.play_arrow_rounded,
+                        onTap: () { onControl('start'); },
+                      )
+                    else if (status == 'error')
+                      _MiniAction(
+                        label: '重试',
+                        icon: Icons.refresh_rounded,
+                        onTap: () { onControl('retry'); },
+                      ),
+                    _MiniAction(
+                      label: '删除',
+                      icon: Icons.delete_outline_rounded,
+                      danger: true,
+                      onTap: () { onDelete(); },
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
