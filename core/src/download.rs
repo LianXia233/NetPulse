@@ -78,7 +78,7 @@ pub struct DlState {
     pub connections: usize,
     pub block_kb: u32,
     pub retries: u32,
-    pub name: String,
+    pub name: Mutex<String>,
     pub dir: String,
     pub kind: Mutex<String>,
     pub parts_total: AtomicU64,
@@ -118,6 +118,18 @@ fn cancel_status(stop_requested: bool) -> &'static str {
         "stopped"
     } else {
         "paused"
+    }
+}
+
+fn state_name(state: &DlState) -> String {
+    state.name.lock().unwrap().clone()
+}
+
+/// 最终落盘文件名与最初请求不同（同名追加序号）时，同步任务展示名与最终路径。
+fn update_saved_location(state: &DlState, saved: &Path) {
+    *state.final_path.lock().unwrap() = saved.to_path_buf();
+    if let Some(n) = saved.file_name() {
+        *state.name.lock().unwrap() = n.to_string_lossy().to_string();
     }
 }
 
@@ -316,8 +328,18 @@ fn url_hash(url: &str, name: &str) -> String {
 }
 
 /// 目标文件重名时生成 "name (1).ext"，绝不静默覆盖已有文件。
+fn name_taken(dir: &Path, candidate: &str) -> bool {
+    let path = dir.join(candidate);
+    if path.exists() {
+        return true;
+    }
+    let key = path.to_string_lossy().to_string();
+    targets().lock().unwrap().contains(&key)
+}
+
+/// 同名文件已存在（或同名任务正在下载）时，在文件名后追加序号，如 `video (1).mp4`。
 fn unique_final_name(dir: &Path, name: &str) -> String {
-    if !dir.join(name).exists() {
+    if !name_taken(dir, name) {
         return name.to_string();
     }
     let (stem, ext) = match name.rsplit_once('.') {
@@ -326,7 +348,7 @@ fn unique_final_name(dir: &Path, name: &str) -> String {
     };
     for i in 1..=9999 {
         let candidate = format!("{} ({}){}", stem, i, ext);
-        if !dir.join(&candidate).exists() {
+        if !name_taken(dir, &candidate) {
             return candidate;
         }
     }
@@ -341,38 +363,30 @@ fn now_secs() -> u64 {
 }
 
 /// 把已写完的临时文件落成正式文件。
-/// 先 rename；若目标已存在且文件系统拒绝覆盖（部分 Android FUSE 行为），
-/// 会把旧同名文件备份成唯一名字后再试；再不行退化为复制 + 删除临时文件，
-/// 避免「进度已 100% 却因为改名失败被判失败」。
+/// 遇到同名文件（成品、目录或正在写入的同名任务）时，保留原文件并把新文件
+/// 命名为 `名称 (1).扩展名` 这类带序号的名字，绝不覆盖用户已有文件；
+/// rename 失败时退化为复制 + 删除临时文件，避免「进度 100% 却失败」。
 fn finalize_file(data_path: &Path, final_path: &Path, meta_path: &Path) -> Result<PathBuf, String> {
     let mut dest = final_path.to_path_buf();
-    if dest.is_dir() {
+    if dest.exists() {
         if let (Some(dir), Some(fname)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str()))
         {
             dest = dir.join(unique_final_name(dir, fname));
         }
     }
-    if fs::rename(data_path, &dest).is_err() {
-        if dest.is_file() {
-            if let (Some(dir), Some(fname)) =
-                (dest.parent(), dest.file_name().and_then(|s| s.to_str()))
-            {
-                let backup = dir.join(unique_final_name(dir, fname));
-                if fs::rename(&dest, &backup).is_ok() {
-                    let _ = fs::rename(data_path, &dest);
-                }
+    if fs::rename(data_path, &dest).is_err() && data_path.exists() {
+        if let (Some(dir), Some(fname)) = (dest.parent(), dest.file_name().and_then(|s| s.to_str()))
+        {
+            // 目标在收尾期间被占用时再次避让，避免覆盖。
+            if name_taken(dir, fname) {
+                dest = dir.join(unique_final_name(dir, fname));
             }
         }
-        if data_path.exists() {
-            if dest.is_file() {
-                let _ = fs::remove_file(&dest);
-            }
-            fs::copy(data_path, &dest).map_err(|e| format!("复制到最终文件失败: {}", e))?;
-            if let Ok(f) = File::open(&dest) {
-                let _ = f.sync_all();
-            }
-            let _ = fs::remove_file(data_path);
+        fs::copy(data_path, &dest).map_err(|e| format!("复制到最终文件失败: {}", e))?;
+        if let Ok(f) = File::open(&dest) {
+            let _ = f.sync_all();
         }
+        let _ = fs::remove_file(data_path);
     }
     if !dest.is_file() {
         return Err("最终文件不存在".into());
@@ -658,7 +672,7 @@ pub fn add(args: Value) -> Result<Value, String> {
         connections,
         block_kb,
         retries,
-        name: name.clone(),
+        name: Mutex::new(name.clone()),
         dir: dir.clone(),
         kind: Mutex::new("http".into()),
         parts_total: AtomicU64::new(0),
@@ -889,16 +903,14 @@ fn run(
     let final_path = state.final_path.lock().unwrap().clone();
     // 本地分块已完整时直接收尾（重试「100% 但保存失败」无需再联网探测）。
     if let Some((size, saved)) = try_finalize_local(&state, &data_path, &meta_path, &final_path) {
-        if saved != final_path {
-            *state.final_path.lock().unwrap() = saved.clone();
-        }
+        update_saved_location(&state, &saved);
         state.size.store(size, Ordering::Relaxed);
         state.done.store(size, Ordering::Relaxed);
         *state.status.lock().unwrap() = "done".into();
-        task.emit(json!({"type": "done", "path": saved.to_string_lossy(), "size": size}));
+        task.emit(json!({"type": "done", "path": saved.to_string_lossy(), "size": size, "name": state_name(&state)}));
         task.finish(
             "done",
-            json!({"path": saved.to_string_lossy(), "size": size, "name": state.name, "resumed": true}),
+            json!({"path": saved.to_string_lossy(), "size": size, "name": state_name(&state), "resumed": true}),
         );
         return;
     }
@@ -1006,7 +1018,7 @@ fn run(
     *state.status.lock().unwrap() = "running".into();
     task.emit(json!({
         "type": "probe", "size": size, "supports_range": supports_range,
-        "name": state.name, "path": final_path.to_string_lossy()
+        "name": state_name(&state), "path": final_path.to_string_lossy()
     }));
 
     let pool = Arc::new(build_cdn_pool(&all_urls, &state.dns, &ip_mode, &dns_mode));
@@ -1541,14 +1553,12 @@ fn run(
         drop(file);
         match finalize_file(&data_path, &final_path, &meta_path) {
             Ok(saved) => {
-                if saved != final_path {
-                    *state.final_path.lock().unwrap() = saved.clone();
-                }
+                update_saved_location(&state, &saved);
                 *state.status.lock().unwrap() = "done".into();
                 task.emit(json!({"type": "done", "path": saved.to_string_lossy(), "size": size}));
                 task.finish(
                     "done",
-                    json!({"path": saved.to_string_lossy(), "size": size, "name": state.name}),
+                    json!({"path": saved.to_string_lossy(), "size": size, "name": state_name(&state)}),
                 );
             }
             Err(e) => {
@@ -2338,9 +2348,7 @@ fn run_manifest(
     drop(file);
     match finalize_file(&data_path, &final_path, &meta_path) {
         Ok(saved) => {
-            if saved != final_path {
-                *state.final_path.lock().unwrap() = saved.clone();
-            }
+            update_saved_location(&state, &saved);
             state.size.store(total_bytes, Ordering::Relaxed);
             state.done.store(total_bytes, Ordering::Relaxed);
             *state.status.lock().unwrap() = "done".into();
@@ -2349,7 +2357,7 @@ fn run_manifest(
                 "done",
                 json!({
                     "path": saved.to_string_lossy(), "size": total_bytes,
-                    "name": state.name, "parts": total_parts, "kind": if hls {"hls"} else {"dash"}
+                    "name": state_name(&state), "parts": total_parts, "kind": if hls {"hls"} else {"dash"}
                 }),
             );
         }
@@ -2433,7 +2441,7 @@ fn save_meta(
     let text = json!({
         "version": 2,
         "url": state.url,
-        "name": state.name,
+        "name": state_name(state),
         "size": size,
         "etag": state.etag.lock().unwrap().clone(),
         "last_modified": state.last_modified.lock().unwrap().clone(),
@@ -2646,7 +2654,10 @@ pub fn list() -> Value {
         items.push(json!({
             "id": id,
             "url": s.url,
-            "name": s.name,
+            "name": s.name.lock().unwrap().clone(),
+            "path": s.final_path.lock().unwrap().to_string_lossy(),
+            "data_file": s.data_path.lock().unwrap().to_string_lossy(),
+            "meta_file": s.meta_path.lock().unwrap().to_string_lossy(),
             "dir": s.dir,
             "size": s.size.load(Ordering::Relaxed),
             "done": s.done.load(Ordering::Relaxed),
@@ -2757,7 +2768,10 @@ pub fn detail(args: &Value) -> Result<Value, String> {
         "url": state.url,
         "mirrors": state.mirrors,
         "dns_servers": state.dns,
-        "name": state.name,
+        "name": state_name(&state),
+        "path": state.final_path.lock().unwrap().to_string_lossy(),
+        "data_file": state.data_path.lock().unwrap().to_string_lossy(),
+        "meta_file": state.meta_path.lock().unwrap().to_string_lossy(),
         "size": state.size.load(Ordering::Relaxed),
         "done": state.done.load(Ordering::Relaxed),
         "mbps": (state.speed_kbps.load(Ordering::Relaxed) as f64) / 100.0,
@@ -3222,6 +3236,27 @@ mod tests {
         assert_ne!(saved2, dir.join("b.bin"));
         assert_eq!(fs::read(&saved2).unwrap(), b"other");
         assert!(!data2.exists());
+
+        // 同名成品文件已存在：保留原文件，新文件自动追加序号。
+        let existing = dir.join("same.mp4");
+        fs::write(&existing, b"old-file").unwrap();
+        let make_temp = |tag: &str| {
+            let data = dir.join(format!(".same.mp4.{}.pmdown", tag));
+            let meta = dir.join(format!(".same.mp4.{}.pmdown.json", tag));
+            fs::write(&data, tag.as_bytes()).unwrap();
+            fs::write(&meta, b"{}").unwrap();
+            (data, meta)
+        };
+        let (d1, m1) = make_temp("aaaa1111aaaa1111");
+        let saved3 = finalize_file(&d1, &existing, &m1).unwrap();
+        assert_eq!(saved3, dir.join("same (1).mp4"));
+        assert_eq!(fs::read(&existing).unwrap(), b"old-file");
+        assert_eq!(fs::read(&saved3).unwrap(), b"aaaa1111aaaa1111");
+        let (d2, m2) = make_temp("bbbb2222bbbb2222");
+        let saved4 = finalize_file(&d2, &existing, &m2).unwrap();
+        assert_eq!(saved4, dir.join("same (2).mp4"));
+        assert_eq!(fs::read(&existing).unwrap(), b"old-file");
+        assert_eq!(fs::read(&saved4).unwrap(), b"bbbb2222bbbb2222");
         let _ = fs::remove_dir_all(&dir);
     }
 

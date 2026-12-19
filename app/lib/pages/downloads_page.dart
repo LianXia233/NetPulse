@@ -73,17 +73,32 @@ class _DownloadsPageState extends State<DownloadsPage> {
       // 实时任务的配置回写到本地记录；进程被杀后仍能继续。
       for (final item in live) {
         final key = AppStore.downloadRecordKey(item);
-        final old = store.findDownloadRecord(key);
+        final liveId = item['id']?.toString() ?? '';
+        var old = store.findDownloadRecord(key);
+        // 同名追加序号后任务名会变化，按 id 找回旧记录并替换，避免列表出现重复条目。
+        if (old == null && liveId.isNotEmpty) {
+          final byId = store.downloadRecords.where((r) => r['id']?.toString() == liveId).toList();
+          if (byId.isNotEmpty) {
+            old = byId.first;
+            if (AppStore.downloadRecordKey(old) != key) {
+              store.downloadRecords.remove(old);
+              meaningful = true;
+            }
+          }
+        }
         final st = item['status']?.toString() ?? 'running';
-        if ((st == 'done' || st == 'error' || st == 'paused') &&
+        if ((st == 'done' || st == 'error' || st == 'paused' || st == 'stopped') &&
             old?['status']?.toString() != st) {
           meaningful = true;
         }
         store.upsertDownloadRecord({
-          'id': item['id']?.toString() ?? '',
+          'id': liveId,
           'url': item['url']?.toString() ?? '',
           'name': item['name']?.toString() ?? '',
           'dir': item['dir']?.toString() ?? store.downloadDirEffective,
+          if (item['path'] != null) 'path': item['path'],
+          if (item['data_file'] != null) 'data_file': item['data_file'],
+          if (item['meta_file'] != null) 'meta_file': item['meta_file'],
           'kind': item['kind']?.toString() ?? 'http',
           'status': item['status']?.toString() ?? 'running',
           'size': item['size'] ?? 0,
@@ -349,25 +364,28 @@ class _DownloadsPageState extends State<DownloadsPage> {
   /// 清理已完成任务记录：只删记录，不碰磁盘上的文件。
   Future<void> _clearFinished() async {
     final store = AppScope.of(context);
-    final keys = store.downloadRecords
+    final done = store.downloadRecords
         .where((r) => r['status']?.toString() == 'done')
-        .map(AppStore.downloadRecordKey)
         .toList();
+    final keys = done.map(AppStore.downloadRecordKey).toList();
     if (keys.isEmpty) {
       pmToast(context, '暂无已完成的记录');
       return;
     }
-    final ok = await askConfirm(
-      context,
-      title: '清理已完成记录',
-      message: '将移除 ${keys.length} 条已完成任务的记录，已下载的文件仍保留在下载目录。',
-      confirmLabel: '清理',
-    );
-    if (!ok || !mounted) return;
+    final withFile = await askClearFinished(context, done.length);
+    if (withFile == null || !mounted) return;
+    if (withFile) {
+      for (final rec in done) {
+        final files = await probeTaskFiles(rec, store.downloadDirEffective);
+        await purgePaths(files.targets);
+      }
+    }
     final removed = store.removeDownloadRecords(keys);
     _scanDone = false;
     await _refresh();
-    if (mounted) pmToast(context, '已清理 $removed 条记录');
+    if (mounted) {
+      pmToast(context, withFile ? '已清理 $removed 条记录并删除本地文件' : '已清理 $removed 条记录，本地文件已保留');
+    }
   }
 
   void _openBrowser() {

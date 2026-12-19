@@ -182,7 +182,7 @@ Future<bool?> askDeleteTask(BuildContext context, TaskFiles files) {
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          '同时删除已下载的文件',
+                          '同时删除本地文件（${formatBytes(files.targetBytes)}）',
                           style: ctx.text.bodyMedium?.copyWith(fontSize: 14.5, color: scheme.onSurface),
                         ),
                       ),
@@ -208,6 +208,89 @@ Future<bool?> askDeleteTask(BuildContext context, TaskFiles files) {
               onPressed: () => Navigator.pop(ctx, true),
               child: Text(
                 withFile ? '删除任务与文件' : '删除任务',
+                style: TextStyle(color: pm.warn, fontWeight: FontWeight.w600),
+              ),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+/// 清理已完成记录时的确认框：可选是否同时删除这些任务的本地文件。
+///
+/// 返回 `null` 表示取消；`false` 表示仅清理记录；`true` 表示连本地文件一起删。
+Future<bool?> askClearFinished(BuildContext context, int count) {
+  var withFile = false;
+  final pm = context.pm;
+  return showDialog<bool>(
+    context: context,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setLocal) {
+        final sheet = ctx.pm;
+        final scheme = ctx.scheme;
+        return AlertDialog(
+          backgroundColor: sheet.card,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(24)),
+          title: Text(
+            '清理已完成记录',
+            style: ctx.text.titleLarge?.copyWith(fontSize: 19, color: scheme.onSurface),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '将移除 $count 条已完成任务的记录。',
+                style: ctx.text.bodyMedium?.copyWith(fontSize: 14.5, color: scheme.onSurface, height: 1.45),
+              ),
+              const SizedBox(height: 10),
+              PmPressable(
+                onTap: () => setLocal(() => withFile = !withFile),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: IgnorePointer(
+                        child: Checkbox(
+                          value: withFile,
+                          onChanged: (_) {},
+                          activeColor: sheet.warn,
+                          materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '同时删除这些任务的本地文件',
+                        style: ctx.text.bodyMedium?.copyWith(fontSize: 14.5, color: scheme.onSurface),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                withFile
+                    ? '任务记录与本地已下载文件都会被删除，无法恢复。'
+                    : '只清理任务记录，已下载的本地文件会保留在下载目录。',
+                style: ctx.text.bodySmall?.copyWith(fontSize: 12.5, height: 1.5, color: sheet.muted),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: Text('取消', style: TextStyle(color: pm.muted)),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text(
+                withFile ? '清理记录与文件' : '仅清理记录',
                 style: TextStyle(color: pm.warn, fontWeight: FontWeight.w600),
               ),
             ),
