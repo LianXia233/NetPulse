@@ -2,15 +2,17 @@
 //!
 //! 每个工作线程绑定一个由 DNS 解析得到的 CDN 节点 IP；失败时在 IP 池内轮换重试。
 
+use crate::dl_sched;
 use crate::dns;
 use crate::http::{parse_bind, parse_url, send, Req, ResolveCache};
+use crate::netfail::{self, FailureKind};
 use crate::{new_task, spawn_task, Task};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -578,6 +580,75 @@ fn parse_content_range(v: &str) -> Option<u64> {
     total.parse::<u64>().ok()
 }
 
+/// ETag 弱比较：忽略 `W/` 前缀与首尾空白，避免同一对象的强弱标签差异误判。
+fn etag_equivalent(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix("W/")
+            .or_else(|| t.strip_prefix("w/"))
+            .unwrap_or(t)
+            .trim()
+    }
+    norm(a) == norm(b)
+}
+
+/// 完整解析 206 响应的 `Content-Range: bytes start-end/total`（total 可为 `*`）。
+fn parse_content_range_parts(v: &str) -> Option<(u64, u64, Option<u64>)> {
+    let body = v.trim().strip_prefix("bytes ")?.trim();
+    let (range, total) = body.split_once('/')?;
+    let (a, b) = range.split_once('-')?;
+    let start = a.trim().parse::<u64>().ok()?;
+    let end = b.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    Some((start, end, total))
+}
+
+/// 目录所在文件系统的可用字节数（statvfs 失败时返回 None，不阻断下载）。
+fn disk_available_bytes(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    Some((st.f_bavail as u64).saturating_mul(unit))
+}
+
+/// 落盘前预检可用空间：临时文件已实际占用的块不算缺口，并保留 4MB 余量。
+fn ensure_disk_space(dir: &Path, data_path: &Path, size: u64) -> Result<(), String> {
+    let Some(avail) = disk_available_bytes(dir) else {
+        return Ok(());
+    };
+    let allocated = fs::metadata(data_path)
+        .map(|m| m.blocks().saturating_mul(512))
+        .unwrap_or(0)
+        .min(size);
+    let need = size.saturating_sub(allocated);
+    const RESERVE: u64 = 4 * 1024 * 1024;
+    if avail < need.saturating_add(RESERVE) {
+        let need_mb = (need + RESERVE) as f64 / (1024.0 * 1024.0);
+        let avail_mb = avail as f64 / (1024.0 * 1024.0);
+        return Err(format!(
+            "磁盘空间不足：需要约 {:.1} MB，可用 {:.1} MB，请清理空间后重试",
+            need_mb, avail_mb
+        ));
+    }
+    Ok(())
+}
+
 pub fn add(args: Value) -> Result<Value, String> {
     let url = args["url"]
         .as_str()
@@ -727,14 +798,19 @@ fn send_with_retry(
     cache: &ResolveCache,
     attempts: u32,
 ) -> Result<crate::http::Response, String> {
+    let attempts = attempts.max(1);
     let mut last = String::new();
-    for i in 0..attempts.max(1) {
+    for i in 0..attempts {
         match send(req, cache) {
             Ok(r) => return Ok(r),
             Err(e) => {
+                let kind = netfail::classify(&e);
                 last = e;
-                if i + 1 < attempts {
-                    thread::sleep(Duration::from_millis(150 * (i + 1) as u64));
+                if i + 1 < attempts && kind.retriable_same_path() {
+                    let wait = netfail::backoff_ms(kind, i, 0).clamp(120, 1200);
+                    thread::sleep(Duration::from_millis(wait));
+                } else if i + 1 < attempts {
+                    break;
                 }
             }
         }
@@ -810,6 +886,63 @@ fn build_cdn_pool(
         }
     }
     out
+}
+
+/// 单个 CDN 节点的健康状态：连续失败后进入短暂冷却，成功一次立即恢复。
+#[derive(Clone, Default)]
+struct NodeHealthState {
+    fails: u32,
+    cooldown_until: Option<Instant>,
+}
+
+type NodeHealth = Arc<Mutex<Vec<NodeHealthState>>>;
+
+fn new_node_health(pool: &[CdnEntry]) -> NodeHealth {
+    Arc::new(Mutex::new(vec![NodeHealthState::default(); pool.len()]))
+}
+
+fn health_mark_ok(health: &NodeHealth, idx: usize) {
+    if let Some(h) = health.lock().unwrap().get_mut(idx) {
+        h.fails = 0;
+        h.cooldown_until = None;
+    }
+}
+
+fn health_mark_fail(health: &NodeHealth, idx: usize, kind: FailureKind) {
+    if let Some(h) = health.lock().unwrap().get_mut(idx) {
+        h.fails = h.fails.saturating_add(1);
+        let ms = netfail::node_cooldown_ms(kind, h.fails);
+        if ms > 0 {
+            h.cooldown_until = Some(Instant::now() + Duration::from_millis(ms));
+        }
+    }
+}
+
+/// 健康感知的节点选择：按 `pool_pick` 的顺序扫描，跳过冷却中的坏节点；
+/// 若所有节点都在冷却（例如整机断网），仍回退到原顺序轮换以免卡死。
+fn pool_pick_healthy(
+    pool: &[CdnEntry],
+    health: &NodeHealth,
+    pref: Option<usize>,
+    rank: usize,
+    attempt: usize,
+) -> usize {
+    let now = Instant::now();
+    let guard = health.lock().unwrap();
+    for extra in 0..pool.len() {
+        let cand = pool_pick(pool, pref, rank, attempt.saturating_add(extra));
+        let cooling = guard
+            .get(cand)
+            .map(|h| h.cooldown_until.is_some_and(|until| until > now))
+            .unwrap_or(false);
+        if !cooling {
+            return cand;
+        }
+    }
+    // 全部冷却：优先选冷却最早结束的节点，避免无意义的随机撞坏节点。
+    let best =
+        (0..pool.len()).min_by_key(|&i| guard.get(i).and_then(|h| h.cooldown_until).unwrap_or(now));
+    best.unwrap_or_else(|| pool_pick(pool, pref, rank, attempt))
 }
 
 /// 选出本线程第 `attempt` 次尝试该用的节点。
@@ -1023,6 +1156,8 @@ fn run(
 
     let pool = Arc::new(build_cdn_pool(&all_urls, &state.dns, &ip_mode, &dns_mode));
     *state.cdn.lock().unwrap() = (*pool).clone();
+    let health = new_node_health(&pool);
+    let fatal_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     // 参与分流的 DNS 列表：线程 i 固定首选第 i % n 台，避免所有连接挤在同一台 DNS 上。
     // 用下标列表而不是数量，某台 DNS 完全失败时也不会让分组错位。
     let dns_used: Arc<Vec<usize>> = Arc::new({
@@ -1104,6 +1239,18 @@ fn run(
             }
         }
     }
+    let initial_done_guess: u64 = chunks.iter().map(|c| c.2).sum();
+    // 落盘前检查可用空间：空间不足时直接给出明确错误，而不是写到一半 ENOSPC。
+    if let Err(msg) = ensure_disk_space(Path::new(&state.dir), &data_path, size) {
+        *state.error.lock().unwrap() = Some(msg.clone());
+        *state.status.lock().unwrap() = "error".into();
+        task.emit(json!({"type": "error", "message": msg}));
+        task.finish(
+            "error",
+            json!({"error": msg, "done": initial_done_guess, "size": size}),
+        );
+        return;
+    }
     let file = match OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -1167,12 +1314,16 @@ fn run(
 
     let headers = Arc::new(headers.clone());
     let bind_if = Arc::new(bind_if);
+    let expected_etag = state.etag.lock().unwrap().clone();
+    let expected_lm = state.last_modified.lock().unwrap().clone();
+    let primary_url = state.url.clone();
     let wstats: Vec<Arc<WorkerStat>> = (0..connections)
         .map(|w| Arc::new(WorkerStat::new(w)))
         .collect();
     *state.workers.lock().unwrap() = wstats.clone();
-    // 连接数按需爬升：先 2 条探路，服务器持续供流时再逐步加码。
-    let ramp = Arc::new(AtomicUsize::new(connections.clamp(1, 2)));
+    // 连接数按需爬升：先 4 条（与浏览器单主机并发同量级），
+    // 每 2 秒根据总吞吐增益决定是否加倍，无收益则冻结在当前规模。
+    let ramp = Arc::new(AtomicUsize::new(connections.clamp(1, 4)));
     // 分段拆分与工作线程落盘互斥：避免拆分瞬间旧线程把数据写过新边界。
     let split_guard = Arc::new(Mutex::new(()));
     let mut handles = Vec::new();
@@ -1195,6 +1346,11 @@ fn run(
         let ramp = ramp.clone();
         let dns_used = dns_used.clone();
         let split_guard = split_guard.clone();
+        let health = health.clone();
+        let fatal_error = fatal_error.clone();
+        let expected_etag = expected_etag.clone();
+        let expected_lm = expected_lm.clone();
+        let primary_url = primary_url.clone();
         let mut chunk_buf = vec![0u8; 256 * 1024];
         handles.push(thread::spawn(move || loop {
             if cancel.load(Ordering::Relaxed) {
@@ -1274,16 +1430,27 @@ fn run(
                     bind_ip,
                     bind_if.as_str(),
                     &state.conn_cap,
+                    &health,
+                    &primary_url,
+                    expected_etag.as_deref(),
+                    expected_lm.as_deref(),
+                    size,
                     &mut chunk_buf,
                     &split_guard,
                 );
                 match r {
-                    Err(e) if extra < 4 && !cancel.load(Ordering::Relaxed) => {
+                    Err(e)
+                        if extra < 4
+                            && !netfail::is_fatal(&e)
+                            && !cancel.load(Ordering::Relaxed) =>
+                    {
                         extra += 1;
                         stat.errs.fetch_add(1, Ordering::Relaxed);
+                        let kind = netfail::classify(&e);
                         *stat.last_error.lock().unwrap() = e;
-                        // 退避逐步拉长，给移动网络切换/恢复留出时间。
-                        thread::sleep(Duration::from_millis(300 * extra as u64));
+                        // 按失败类别退避：移动网络切换/限流恢复需要不同等待时间。
+                        let wait = netfail::backoff_ms(kind, extra, w as u64).clamp(200, 2500);
+                        thread::sleep(Duration::from_millis(wait));
                     }
                     other => break other,
                 }
@@ -1297,7 +1464,18 @@ fn run(
                     *stat.state.lock().unwrap() = "失败".into();
                     stat.errs.fetch_add(1, Ordering::Relaxed);
                     *stat.last_error.lock().unwrap() = e.clone();
-                    task.emit(json!({"type": "chunk_error", "index": idx, "message": e}));
+                    task.emit(json!({"type": "chunk_error", "index": idx, "message": e.clone()}));
+                    if netfail::is_fatal(&e) {
+                        // 磁盘写满、权限错误、源文件变化：立即终止整个任务并保留临时文件。
+                        if let Ok(mut f) = fatal_error.lock() {
+                            if f.is_none() {
+                                *f = Some(e);
+                            }
+                        }
+                        cancel.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let kind = netfail::classify(&e);
                     let attempt = {
                         let mut a = retry_attempts.lock().unwrap();
                         let n = a.entry(idx).or_insert(0);
@@ -1306,14 +1484,15 @@ fn run(
                     };
                     if attempt < 12 {
                         retry_queue.lock().unwrap().push_back(idx);
-                        thread::sleep(Duration::from_millis(350));
+                        let wait = netfail::backoff_ms(kind, attempt, w as u64).clamp(250, 3000);
+                        thread::sleep(Duration::from_millis(wait));
                     }
                 }
             }
         }));
     }
 
-    // 3) 采样 + 元数据落盘
+    // 3) 采样、自适应调度与元数据落盘
     let start = Instant::now();
     let mut last = Instant::now();
     let mut last_done = initial_done;
@@ -1327,15 +1506,23 @@ fn run(
         .map(|c| c.load(Ordering::Relaxed))
         .collect();
     let mut stall_since: Vec<Instant> = vec![Instant::now(); prev_done.len()];
+    // 每个分段的 EWMA 速率（字节/秒）；0 表示尚无样本或已停滞。
+    let mut chunk_rates: Vec<f64> = vec![0.0; prev_done.len()];
     let mut split_count = 0usize;
     let mut last_meta_save = Instant::now();
+    // 连接爬坡状态：每 2 秒比较一次总吞吐增益，有收益才加倍。
+    let mut ramp_now = ramp.load(Ordering::Relaxed);
+    let mut ramp_prev_bps = 0.0f64;
+    let mut ramp_win_bytes = initial_done;
+    let mut ramp_win_at = Instant::now();
+    let ramp_window = Duration::from_secs(2);
     loop {
         thread::sleep(Duration::from_millis(500));
-        let elapsed_ms = start.elapsed().as_millis() as usize;
-        let target = (2 + elapsed_ms / 700)
-            .min(connections)
-            .min(state.conn_cap.load(Ordering::Relaxed).max(1));
-        ramp.store(target, Ordering::Relaxed);
+        let cap_now = state.conn_cap.load(Ordering::Relaxed).max(1);
+        if ramp_now > cap_now {
+            ramp_now = cap_now;
+            ramp.store(ramp_now, Ordering::Relaxed);
+        }
         // 进度由各分段的 cursor 统一汇总，worker 不再累加全局计数器；
         // 这样重试、分段拆分都不会重复计数。
         let done = {
@@ -1378,7 +1565,8 @@ fn run(
             return;
         }
         let dt = last.elapsed().as_secs_f64().max(0.001);
-        let mbps = ((done.saturating_sub(last_done)) as f64 * 8.0 / 1_000_000.0) / dt;
+        let window_bps = done.saturating_sub(last_done) as f64 / dt;
+        let mbps = window_bps * 8.0 / 1_000_000.0;
         state
             .speed_kbps
             .store((mbps * 100.0) as u64, Ordering::Relaxed);
@@ -1390,9 +1578,26 @@ fn run(
             w.speed_kbps
                 .store((wmbps * 100.0) as u64, Ordering::Relaxed);
         }
+        // 自适应爬坡：新增连接必须带来实际吞吐增益，否则冻结并发规模，
+        // 避免在服务器限速或移动网络瓶颈下继续加连接触发 403/429。
+        if ramp_win_at.elapsed() >= ramp_window && !cancel.load(Ordering::Relaxed) && done < size {
+            let win_secs = ramp_win_at.elapsed().as_secs_f64().max(0.001);
+            let cur_bps = done.saturating_sub(ramp_win_bytes) as f64 / win_secs;
+            let max_allowed = connections.min(cap_now);
+            let next = dl_sched::ramp_next(ramp_now, max_allowed, ramp_prev_bps, cur_bps);
+            if next != ramp_now {
+                ramp_now = next;
+                ramp.store(ramp_now, Ordering::Relaxed);
+            }
+            ramp_prev_bps = cur_bps;
+            ramp_win_bytes = done;
+            ramp_win_at = Instant::now();
+        }
 
-        // 运行时慢段接管：某段持续 1.2s 没有前进且仍有足够剩余时，
-        // 把它的上界下调到剩余中点，并把后半截作为新段追加给空闲连接。
+        // 运行时慢段接管（ECF + DEMS）：
+        // - 按预计完成时间挑选最慢分段，而不是简单挑剩余字节最多；
+        // - 按持有者与帮手速率比例切分（计入帮手建连耗时），避免固定中点；
+        // - 高吞吐时抬高最小拆分阈值，减少无谓的请求/TLS 开销；低速尾部兜底 128KB。
         {
             let mut meta = chunks_meta.lock().unwrap();
             let mut done_vec = chunk_done.lock().unwrap();
@@ -1400,86 +1605,171 @@ fn run(
             let _sg = split_guard.lock().unwrap();
             let scan_len = meta.len();
             let now = Instant::now();
-            let claimed = queue.load(Ordering::Relaxed);
+            let claimed = queue.load(Ordering::Relaxed).min(scan_len);
+            // 更新每段 EWMA 速率与停滞计时。
             for idx in 0..scan_len {
                 let d = done_vec[idx].load(Ordering::Relaxed);
-                if d > prev_done[idx] {
+                if idx >= claimed {
+                    // 尚未被 Worker 认领：停滞计时从认领后重新开始，避免新段一开工就被拆。
                     prev_done[idx] = d;
                     stall_since[idx] = now;
+                    chunk_rates[idx] = 0.0;
+                    continue;
                 }
-                let (s, e) = meta[idx];
-                let total = e - s + 1;
-                let active = idx < claimed;
-                let remaining = total.saturating_sub(d);
-                if active
-                    && d < total
-                    && remaining > 512 * 1024
-                    && supports_range
-                    && now.duration_since(stall_since[idx]) > Duration::from_millis(1200)
-                    && split_count < connections * 2
-                {
-                    let split_at = s + d + remaining / 2;
-                    if split_at > s + d && split_at < e {
-                        limit_vec[idx].store(split_at, Ordering::Relaxed);
-                        meta[idx] = (s, split_at);
-                        meta.push((split_at + 1, e));
-                        done_vec.push(Arc::new(AtomicU64::new(0)));
-                        limit_vec.push(Arc::new(AtomicU64::new(e)));
-                        prev_done.push(0);
-                        stall_since.push(now);
-                        split_count += 1;
-                        task.emit(json!({
-                            "type": "split", "index": idx, "at": split_at,
-                            "left": [s, split_at], "right": [split_at + 1, e],
-                        }));
+                let delta = d.saturating_sub(prev_done[idx]);
+                if delta > 0 {
+                    let sample = delta as f64 / dt;
+                    chunk_rates[idx] = dl_sched::blend_rate(chunk_rates[idx], sample, false);
+                    prev_done[idx] = d;
+                    stall_since[idx] = now;
+                } else {
+                    chunk_rates[idx] *= 0.5;
+                    if now.duration_since(stall_since[idx]) > Duration::from_millis(1200) {
+                        chunk_rates[idx] = 0.0;
                     }
                 }
             }
-            // 空闲连接抢速：当已有分段全部被认领、但仍存在空闲 Worker 时，
-            // 直接选剩余量最大的在传分段对半拆开，不等待它“卡住”。
+            // 帮手速率：当前活动分段里的最快连接，用于估算 ETA 与平衡切分比例。
+            let active_count = (0..scan_len)
+                .filter(|&idx| {
+                    let (s, e) = meta[idx];
+                    idx < claimed && done_vec[idx].load(Ordering::Relaxed) < e - s + 1
+                })
+                .count()
+                .max(1);
+            let mut helper_bps: Option<f64> = None;
+            for idx in 0..claimed {
+                let (s, e) = meta[idx];
+                if done_vec[idx].load(Ordering::Relaxed) > e - s {
+                    continue;
+                }
+                let r = chunk_rates[idx];
+                if r > 0.0 && helper_bps.map(|b| r > b).unwrap_or(true) {
+                    helper_bps = Some(r);
+                }
+            }
+            if helper_bps.is_none() && window_bps > 0.0 {
+                helper_bps = Some(window_bps / active_count as f64);
+            }
+            let split_floor = dl_sched::dynamic_min_split_bps(window_bps);
+            let max_splits = connections * 2;
+
+            // 停滞接管：某段持续 1.2s 没有前进，立即按比例把大部分剩余区间交给帮手。
+            for idx in 0..scan_len {
+                if split_count >= max_splits || !supports_range {
+                    break;
+                }
+                if idx >= claimed {
+                    continue;
+                }
+                let d = done_vec[idx].load(Ordering::Relaxed);
+                let (s, e) = meta[idx];
+                let total = e - s + 1;
+                if d >= total {
+                    continue;
+                }
+                let remaining = total.saturating_sub(d);
+                let stalled = now.duration_since(stall_since[idx]) > Duration::from_millis(1200);
+                if !stalled || remaining < dl_sched::MIN_SPLIT_PIECE * 2 {
+                    continue;
+                }
+                let holder = if chunk_rates[idx] > 0.0 {
+                    Some(chunk_rates[idx])
+                } else {
+                    Some(0.0)
+                };
+                let Some(keep) = dl_sched::balanced_keep(
+                    remaining,
+                    holder,
+                    helper_bps,
+                    dl_sched::SPLIT_SETUP_SECS,
+                ) else {
+                    continue;
+                };
+                let split_at = s + d + keep - 1;
+                if split_at >= s + d && split_at < e {
+                    limit_vec[idx].store(split_at, Ordering::Relaxed);
+                    meta[idx] = (s, split_at);
+                    meta.push((split_at + 1, e));
+                    done_vec.push(Arc::new(AtomicU64::new(0)));
+                    limit_vec.push(Arc::new(AtomicU64::new(e)));
+                    prev_done.push(0);
+                    stall_since.push(now);
+                    chunk_rates.push(0.0);
+                    split_count += 1;
+                    task.emit(json!({
+                        "type": "split", "index": idx, "at": split_at,
+                        "left": [s, split_at], "right": [split_at + 1, e],
+                        "reason": "slow-rescue",
+                    }));
+                }
+            }
+
+            // 空闲连接抢速：已有分段都被认领但仍存在可启动的空闲 Worker 时，
+            // 按 ETA 选最慢分段并均衡切分，不等待它“卡住”。
+            // 只统计 ramp 允许启动的 Worker，避免把尚未启用的爬坡槽位当成空闲。
+            let allowed_workers = ramp.load(Ordering::Relaxed).max(1).min(wstats.len());
             let idle = wstats
                 .iter()
+                .take(allowed_workers)
                 .filter(|w| {
                     let st = w.state.lock().unwrap();
                     *st != "下载中" && *st != "失败"
                 })
                 .count();
+            let claimed_now = queue.load(Ordering::Relaxed).min(meta.len());
             if supports_range
                 && idle > 0
-                && claimed >= scan_len
+                && claimed_now >= meta.len()
                 && done < size
-                && split_count < connections * 2
+                && split_count < max_splits
             {
-                let mut best: Option<(usize, u64)> = None;
-                for idx in 0..scan_len {
-                    let d = done_vec[idx].load(Ordering::Relaxed);
-                    let (s, e) = meta[idx];
-                    let remain = (e - s + 1).saturating_sub(d);
-                    if d < e - s + 1
-                        && remain > 512 * 1024
-                        && best.map(|(_, r)| remain > r).unwrap_or(true)
-                    {
-                        best = Some((idx, remain));
-                    }
-                }
-                if let Some((idx, remain)) = best {
-                    let d = done_vec[idx].load(Ordering::Relaxed);
-                    let (s, e) = meta[idx];
-                    let split_at = s + d + remain / 2;
-                    if split_at > s + d && split_at < e {
-                        limit_vec[idx].store(split_at, Ordering::Relaxed);
-                        meta[idx] = (s, split_at);
-                        meta.push((split_at + 1, e));
-                        done_vec.push(Arc::new(AtomicU64::new(0)));
-                        limit_vec.push(Arc::new(AtomicU64::new(e)));
-                        prev_done.push(0);
-                        stall_since.push(now);
-                        split_count += 1;
-                        task.emit(json!({
-                            "type": "split", "index": idx, "at": split_at,
-                            "left": [s, split_at], "right": [split_at + 1, e],
-                            "reason": "idle-rescue",
-                        }));
+                let scan_now = meta.len();
+                let samples: Vec<dl_sched::ChunkSample> = (0..scan_now)
+                    .map(|idx| {
+                        let (s, e) = meta[idx];
+                        let d = done_vec[idx].load(Ordering::Relaxed);
+                        let remaining = (e - s + 1).saturating_sub(d);
+                        let rate = if chunk_rates[idx] > 0.5 {
+                            Some(chunk_rates[idx])
+                        } else {
+                            None
+                        };
+                        dl_sched::ChunkSample {
+                            remaining,
+                            rate_bps: rate,
+                        }
+                    })
+                    .collect();
+                if let Some(victim) = dl_sched::choose_victim(&samples, split_floor) {
+                    let (s, e) = meta[victim];
+                    let d = done_vec[victim].load(Ordering::Relaxed);
+                    let remaining = (e - s + 1).saturating_sub(d);
+                    // 未知持有者速率时假设与最快连接相同（首次测量前的保守估计）。
+                    let holder = samples[victim].rate_bps.or(helper_bps);
+                    if let Some(keep) = dl_sched::balanced_keep(
+                        remaining,
+                        holder,
+                        helper_bps,
+                        dl_sched::SPLIT_SETUP_SECS,
+                    ) {
+                        let split_at = s + d + keep - 1;
+                        if split_at >= s + d && split_at < e {
+                            limit_vec[victim].store(split_at, Ordering::Relaxed);
+                            meta[victim] = (s, split_at);
+                            meta.push((split_at + 1, e));
+                            done_vec.push(Arc::new(AtomicU64::new(0)));
+                            limit_vec.push(Arc::new(AtomicU64::new(e)));
+                            prev_done.push(0);
+                            stall_since.push(now);
+                            chunk_rates.push(0.0);
+                            split_count += 1;
+                            task.emit(json!({
+                                "type": "split", "index": victim, "at": split_at,
+                                "left": [s, split_at], "right": [split_at + 1, e],
+                                "reason": "idle-rescue",
+                            }));
+                        }
                     }
                 }
             }
@@ -1545,6 +1835,28 @@ fn run(
         )
     };
     state.done.store(done, Ordering::Relaxed);
+    if let Some(raw) = fatal_error.lock().unwrap().clone() {
+        let msg = if raw.contains("[fatal:changed]") {
+            format!(
+                "源文件已变化，当前下载已停止以防拼出损坏文件；已保留分块，请重新下载（{}）",
+                raw
+            )
+        } else {
+            raw
+        };
+        *state.error.lock().unwrap() = Some(msg.clone());
+        *state.status.lock().unwrap() = "error".into();
+        state.speed_kbps.store(0, Ordering::Relaxed);
+        let dv = chunk_done.lock().unwrap();
+        let _ = save_meta(&meta_path, &state, size, &dv, &bounds);
+        drop(dv);
+        task.emit(json!({"type": "error", "message": msg}));
+        task.finish(
+            "error",
+            json!({"error": msg, "done": done, "size": size, "path": data_path.to_string_lossy()}),
+        );
+        return;
+    }
     let coverage_ok = validate_coverage(&bounds, size).is_ok();
     if (finished || done >= size) && all_complete && coverage_ok {
         *state.status.lock().unwrap() = "finalizing".into();
@@ -1661,7 +1973,8 @@ fn resolve_url(base: &str, rel: &str) -> String {
 /// 单次流媒体请求（分片/清单/密钥）的最大字节数。
 const PART_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-fn fetch_bytes(
+#[allow(clippy::too_many_arguments)]
+fn fetch_once(
     url: &str,
     cache: &ResolveCache,
     headers: &[(String, String)],
@@ -1698,12 +2011,68 @@ fn fetch_bytes(
     if r.status != 200 && r.status != 206 {
         return Err(format!("HTTP {} ({})", r.status, url));
     }
+    if let Some(len) = r
+        .header("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        if len > PART_MAX_BYTES {
+            return Err(format!("分片超过大小上限 {} 字节", PART_MAX_BYTES));
+        }
+    }
     let mut out = Vec::new();
     r.reader
-        .take(PART_MAX_BYTES)
+        .take(PART_MAX_BYTES + 1)
         .read_to_end(&mut out)
         .map_err(|e| e.to_string())?;
+    if out.len() as u64 > PART_MAX_BYTES {
+        return Err(format!("分片超过大小上限 {} 字节", PART_MAX_BYTES));
+    }
     Ok(out)
+}
+
+/// 清单 / 密钥 / 分片请求的重试包装：按失败类型退避，4xx 与本地错误快速失败。
+#[allow(clippy::too_many_arguments)]
+fn fetch_bytes_attempts(
+    url: &str,
+    cache: &ResolveCache,
+    headers: &[(String, String)],
+    bind_ip: Option<IpAddr>,
+    bind_if: &str,
+    range: Option<(u64, u64)>,
+    cred_origin: &str,
+    attempts: u32,
+) -> Result<Vec<u8>, String> {
+    let attempts = attempts.max(1);
+    let mut last = String::new();
+    for attempt in 0..attempts {
+        match fetch_once(url, cache, headers, bind_ip, bind_if, range, cred_origin) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let kind = netfail::classify(&e);
+                let retriable = !netfail::is_fatal(&e) && kind.retriable_same_path();
+                if attempt + 1 >= attempts || !retriable {
+                    return Err(e);
+                }
+                let wait = netfail::backoff_ms(kind, attempt, 0).clamp(120, 1500);
+                thread::sleep(Duration::from_millis(wait));
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_bytes(
+    url: &str,
+    cache: &ResolveCache,
+    headers: &[(String, String)],
+    bind_ip: Option<IpAddr>,
+    bind_if: &str,
+    range: Option<(u64, u64)>,
+    cred_origin: &str,
+) -> Result<Vec<u8>, String> {
+    fetch_bytes_attempts(url, cache, headers, bind_ip, bind_if, range, cred_origin, 4)
 }
 
 fn fetch_text(
@@ -2207,6 +2576,7 @@ fn run_manifest(
     };
     let parts = Arc::new(parts);
     let total_parts = parts.len();
+    let part_attempts = (state.retries + 3).clamp(3, 8);
     state
         .parts_total
         .store(total_parts as u64, Ordering::Relaxed);
@@ -2235,22 +2605,16 @@ fn run_manifest(
                 break;
             }
             let p = &parts[i];
-            let mut r = Err("未开始".to_string());
-            for attempt in 0..3 {
-                r = fetch_bytes(
-                    &p.url,
-                    &cache,
-                    &headers,
-                    bind_ip,
-                    &bind_if,
-                    p.range,
-                    &cred_origin,
-                );
-                if r.is_ok() || cancel_task.is_cancelled() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(250 * (attempt + 1)));
-            }
+            let r = fetch_bytes_attempts(
+                &p.url,
+                &cache,
+                &headers,
+                bind_ip,
+                &bind_if,
+                p.range,
+                &cred_origin,
+                part_attempts,
+            );
             match r {
                 Ok(mut bytes) => {
                     if let Some((key, iv)) = &p.key {
@@ -2480,6 +2844,11 @@ fn download_chunk(
     bind_ip: Option<IpAddr>,
     bind_if: &str,
     conn_cap: &AtomicUsize,
+    health: &NodeHealth,
+    primary_url: &str,
+    expected_etag: Option<&str>,
+    expected_lm: Option<&str>,
+    total_size: u64,
     buf: &mut [u8],
     split_guard: &Mutex<()>,
 ) -> Result<(), String> {
@@ -2505,8 +2874,13 @@ fn download_chunk(
     *worker.dns_pref.lock().unwrap() = pref;
     // 同一台 DNS 下的第几条线程，决定组内从哪个节点开始轮。
     let rank = worker_idx / dns_used.len().max(1);
+    let seed = worker_idx as u64;
     for attempt in 0..=retries {
-        let entry = &pool[pool_pick(pool, pref, rank, attempt as usize)];
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let pool_idx = pool_pick_healthy(pool, health, pref, rank, attempt as usize);
+        let entry = &pool[pool_idx];
         let mut req = build_req("GET", &entry.url, headers);
         // 用户自定义 Range 会破坏分段调度，统一忽略。
         req.headers
@@ -2522,6 +2896,8 @@ fn download_chunk(
                 "Range".into(),
                 format!("bytes={}-{}", start + offset, effective_end),
             ));
+            // Range 模式可断点续传：读超时后换连接从 offset 继续，更快从僵死链路脱身。
+            req.read_timeout = Duration::from_secs(8);
         }
         req.headers
             .push(("Accept-Encoding".into(), "identity".into()));
@@ -2531,13 +2907,35 @@ fn download_chunk(
         let mut resp = match send(&req, cache) {
             Ok(r) => r,
             Err(e) => {
+                let kind = netfail::classify(&e);
                 last_err = format!("{} ({})", e, entry.url);
-                if attempt < retries {
-                    thread::sleep(Duration::from_millis(120 + 180 * attempt as u64));
+                health_mark_fail(health, pool_idx, kind);
+                if netfail::is_fatal(&last_err) {
+                    return Err(last_err);
+                }
+                if attempt < retries && (kind.retriable_same_path() || pool.len() > 1) {
+                    let wait = netfail::backoff_ms(kind, attempt, seed).min(2500);
+                    if wait > 0 {
+                        thread::sleep(Duration::from_millis(wait));
+                    }
                 }
                 continue;
             }
         };
+        let status_kind = match resp.status {
+            401 | 407 => Some(FailureKind::Auth),
+            403 => Some(FailureKind::Forbidden),
+            404 | 410 => Some(FailureKind::NotFound),
+            429 => Some(FailureKind::RateLimited),
+            500..=599 => Some(FailureKind::Server),
+            _ => None,
+        };
+        if let Some(kind) = status_kind {
+            health_mark_fail(health, pool_idx, kind);
+        }
+        let retry_after = resp
+            .header("retry-after")
+            .and_then(netfail::parse_retry_after_ms);
         if resp.status == 403 || resp.status == 429 {
             // 服务器拒绝多连接：下调并发上限，避免继续触发风控。
             loop {
@@ -2552,23 +2950,102 @@ fn download_chunk(
             }
         }
         if supports_range && resp.status == 206 {
-            if let Some(cr) = resp.header("content-range") {
-                let expected = start + offset;
-                let got = cr
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|v| v.split('-').next())
-                    .and_then(|v| v.parse::<u64>().ok());
-                if got != Some(expected) {
-                    last_err = format!("Range 起点不符: {} ({})", cr, entry.url);
+            match resp.header("content-range") {
+                Some(cr) => match parse_content_range_parts(cr) {
+                    Some((got_start, got_end, total)) => {
+                        let expected_start = start + offset;
+                        if got_start != expected_start {
+                            last_err = format!("Range 起点不符: {} ({})", cr, entry.url);
+                            health_mark_fail(health, pool_idx, FailureKind::Interrupted);
+                            if attempt < retries {
+                                let wait =
+                                    netfail::backoff_ms(FailureKind::Interrupted, attempt, seed)
+                                        .min(2000);
+                                thread::sleep(Duration::from_millis(wait));
+                            }
+                            continue;
+                        }
+                        if let Some(total) = total {
+                            if total != total_size {
+                                return Err(format!(
+                                    "源文件已变化：长度 {}→{}，请重新下载 [fatal:changed]",
+                                    total_size, total
+                                ));
+                            }
+                            if got_end >= total {
+                                last_err = format!("Content-Range 越界: {} ({})", cr, entry.url);
+                                health_mark_fail(health, pool_idx, FailureKind::Interrupted);
+                                if attempt < retries {
+                                    let wait = netfail::backoff_ms(
+                                        FailureKind::Interrupted,
+                                        attempt,
+                                        seed,
+                                    )
+                                    .min(2000);
+                                    thread::sleep(Duration::from_millis(wait));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    None => {
+                        last_err = format!("Content-Range 无法解析: {} ({})", cr, entry.url);
+                        health_mark_fail(health, pool_idx, FailureKind::Interrupted);
+                        if attempt < retries {
+                            let wait = netfail::backoff_ms(FailureKind::Interrupted, attempt, seed)
+                                .min(2000);
+                            thread::sleep(Duration::from_millis(wait));
+                        }
+                        continue;
+                    }
+                },
+                None => {
+                    last_err = format!("206 响应缺少 Content-Range ({})", entry.url);
+                    health_mark_fail(health, pool_idx, FailureKind::Interrupted);
+                    if attempt < retries {
+                        let wait =
+                            netfail::backoff_ms(FailureKind::Interrupted, attempt, seed).min(2000);
+                        thread::sleep(Duration::from_millis(wait));
+                    }
                     continue;
+                }
+            }
+        }
+        // 只在请求主站（未配置镜像）时校验文件身份；镜像站可能生成不同的 ETag。
+        let check_identity = entry.url == primary_url;
+        if check_identity {
+            if let (Some(exp), Some(got)) = (expected_etag, resp.header("etag")) {
+                if !etag_equivalent(exp, got) {
+                    return Err("源文件已变化（ETag 不一致），请重新下载 [fatal:changed]".into());
+                }
+            }
+            if let (Some(exp), Some(got)) = (expected_lm, resp.header("last-modified")) {
+                if exp != got {
+                    return Err(
+                        "源文件已变化（Last-Modified 不一致），请重新下载 [fatal:changed]".into(),
+                    );
                 }
             }
         }
         if !((!supports_range && resp.status == 200) || (supports_range && resp.status == 206)) {
             last_err = format!("HTTP {} ({})", resp.status, entry.url);
+            if status_kind.is_none() {
+                health_mark_fail(health, pool_idx, FailureKind::Interrupted);
+            }
+            let kind = netfail::classify(&last_err);
+            if !kind.retriable_same_path() && pool.len() <= 1 {
+                return Err(last_err);
+            }
             if attempt < retries {
-                thread::sleep(Duration::from_millis(120 + 180 * attempt as u64));
+                let mut wait = netfail::backoff_ms(kind, attempt, seed);
+                if resp.status == 429 || resp.status == 503 {
+                    if let Some(ra) = retry_after {
+                        wait = wait.max(ra);
+                    }
+                }
+                if wait > 0 {
+                    thread::sleep(Duration::from_millis(wait.min(4000)));
+                }
             }
             continue;
         }
@@ -2610,7 +3087,7 @@ fn download_chunk(
                 } else {
                     let write_at = start + offset;
                     file.write_at(&buf[..allowed], write_at)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| format!("写入文件失败: {}", e))?;
                     offset += allowed as u64;
                     chunk_done.store(offset, Ordering::Relaxed);
                     worker.bytes.fetch_add(allowed as u64, Ordering::Relaxed);
@@ -2623,25 +3100,35 @@ fn download_chunk(
         }
         if let Some(e) = body_err {
             last_err = format!("{} ({})", e, entry.url);
-            if !supports_range {
+            let kind = netfail::classify(&last_err);
+            health_mark_fail(health, pool_idx, kind);
+            if netfail::is_fatal(&last_err) || !supports_range {
                 return Err(last_err);
             }
             if attempt < retries {
-                thread::sleep(Duration::from_millis(150 + 250 * attempt as u64));
+                let wait = netfail::backoff_ms(kind, attempt, seed).min(2500);
+                if wait > 0 {
+                    thread::sleep(Duration::from_millis(wait));
+                }
             }
             continue;
         }
         let final_end = end.min(limit.load(Ordering::Relaxed));
         let expected = final_end.saturating_sub(start) + 1;
         if offset >= expected {
+            health_mark_ok(health, pool_idx);
             return Ok(());
         }
         last_err = format!("分段未完成 {}/{} ({})", offset, expected, entry.url);
+        health_mark_fail(health, pool_idx, FailureKind::Interrupted);
         if !supports_range {
             return Err(last_err);
         }
         if attempt < retries {
-            thread::sleep(Duration::from_millis(120 + 180 * attempt as u64));
+            let wait = netfail::backoff_ms(FailureKind::Interrupted, attempt, seed).min(2500);
+            if wait > 0 {
+                thread::sleep(Duration::from_millis(wait));
+            }
         }
     }
     Err(last_err)
@@ -3092,6 +3579,36 @@ mod tests {
     }
 
     #[test]
+    fn content_range_parts_validate() {
+        assert_eq!(
+            parse_content_range_parts("bytes 100-199/1000"),
+            Some((100, 199, Some(1000)))
+        );
+        assert_eq!(parse_content_range_parts("bytes 0-0/*"), Some((0, 0, None)));
+        assert_eq!(parse_content_range_parts("bytes 199-100/1000"), None);
+        assert_eq!(parse_content_range_parts("items 0-1/2"), None);
+        assert!(etag_equivalent("\"abc\"", "W/\"abc\""));
+        assert!(!etag_equivalent("\"abc\"", "\"abd\""));
+    }
+
+    #[test]
+    fn pool_health_skips_cooling_node_and_recovers() {
+        let pool = vec![entry("1.1.1.1", 0), entry("2.2.2.2", 1)];
+        let health = new_node_health(&pool);
+        assert_eq!(pool_pick_healthy(&pool, &health, None, 0, 0), 0);
+        health_mark_fail(&health, 0, FailureKind::Reset);
+        // 节点 0 在冷却期内应被跳过。
+        assert_eq!(pool_pick_healthy(&pool, &health, None, 0, 0), 1);
+        // 成功一次后立即恢复，冷却与失败计数清零。
+        health_mark_ok(&health, 0);
+        assert_eq!(pool_pick_healthy(&pool, &health, None, 0, 0), 0);
+        // 全部冷却时仍能兜底返回一个节点，不会卡死。
+        health_mark_fail(&health, 0, FailureKind::Reset);
+        health_mark_fail(&health, 1, FailureKind::Reset);
+        assert!(pool_pick_healthy(&pool, &health, None, 0, 0) < pool.len());
+    }
+
+    #[test]
     fn pool_pick_keeps_own_dns_first() {
         let pool = vec![
             entry("1.1.1.1", 0),
@@ -3400,6 +3917,218 @@ mod tests {
         );
         let _ = delete(&json!({"id": id2, "delete_files": true}));
 
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_change_mid_download_fails_cleanly_without_corrupting() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_thread = stop_srv.clone();
+        let total: u64 = 4096;
+        let srv = thread::spawn(move || {
+            while !stop_srv_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut writer = stream;
+                            let mut first = String::new();
+                            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0
+                                    || line == "\r\n"
+                                    || line == "\n"
+                                {
+                                    break;
+                                }
+                            }
+                            if first.starts_with("HEAD ") {
+                                let _ = write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n", total);
+                            } else if first.starts_with("GET ") {
+                                // 探测之后源文件被替换：长度相同但 ETag 已变化。
+                                let _ = write!(writer, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nETag: \"v2\"\r\nConnection: close\r\n\r\n", total - 1, total, total);
+                                let _ = writer.write_all(&vec![7u8; total as usize]);
+                            }
+                            let _ = writer.flush();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("netpulse-changed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let id = add(json!({
+            "url": format!("http://{}/same-size.bin", addr),
+            "dir": dir.to_string_lossy(),
+            "name": "same-size.bin",
+            "connections": 1,
+            "block_kb": 64,
+            "retries": 1,
+        }))
+        .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut status = String::new();
+        for _ in 0..120 {
+            status = detail(&json!({"id": id})).unwrap()["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if matches!(status.as_str(), "error" | "done" | "stopped" | "paused") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(status, "error");
+        let err = detail(&json!({"id": id})).unwrap()["error"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(err.contains("源文件已变化"), "err={err}");
+        assert!(!dir.join("same-size.bin").exists());
+
+        let _ = delete(&json!({"id": id, "delete_files": true}));
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_range_body_resumes_from_offset_and_verifies_bytes() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_thread = stop_srv.clone();
+        let first_abort = Arc::new(AtomicBool::new(true));
+        let first_abort_srv = first_abort.clone();
+        let total: u64 = 512 * 1024;
+        let expected: Arc<Vec<u8>> = Arc::new((0..total).map(|i| (i % 251) as u8).collect());
+        let expected_srv = expected.clone();
+        let srv = thread::spawn(move || {
+            while !stop_srv_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        let expected = expected_srv.clone();
+                        let first_abort = first_abort_srv.clone();
+                        thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut writer = stream;
+                            let mut first = String::new();
+                            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let mut range: Option<(u64, u64)> = None;
+                            loop {
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).unwrap_or(0) == 0
+                                    || line == "\r\n"
+                                    || line == "\n"
+                                {
+                                    break;
+                                }
+                                if let Some(v) =
+                                    line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                                {
+                                    let v = v.trim();
+                                    if let Some((a, b)) = v.split_once('-') {
+                                        if let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>())
+                                        {
+                                            range = Some((a, b));
+                                        }
+                                    }
+                                }
+                            }
+                            if first.starts_with("HEAD ") {
+                                let _ = write!(writer, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", total);
+                                let _ = writer.flush();
+                                return;
+                            }
+                            let (start, end) = range.unwrap_or((0, total - 1));
+                            let end = end.min(total - 1);
+                            let len = end.saturating_sub(start) + 1;
+                            let _ = write!(writer, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", start, end, total, len);
+                            let body = &expected[start as usize..=end as usize];
+                            if first_abort.swap(false, Ordering::SeqCst) {
+                                // 模拟移动网络中途断流：只发一半就关闭连接。
+                                let cut = (body.len() / 2).max(1);
+                                let _ = writer.write_all(&body[..cut]);
+                                let _ = writer.flush();
+                                return;
+                            }
+                            let _ = writer.write_all(body);
+                            let _ = writer.flush();
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("netpulse-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let id = add(json!({
+            "url": format!("http://{}/resume.bin", addr),
+            "dir": dir.to_string_lossy(),
+            "name": "resume.bin",
+            "connections": 2,
+            "block_kb": 32,
+            "retries": 2,
+        }))
+        .unwrap()["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut status = String::new();
+        for _ in 0..200 {
+            status = detail(&json!({"id": id})).unwrap()["status"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            if matches!(status.as_str(), "done" | "error" | "stopped" | "paused") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            status,
+            "done",
+            "detail={}",
+            detail(&json!({"id": id})).unwrap()
+        );
+        assert!(!first_abort.load(Ordering::Relaxed), "模拟断流未被触发");
+        let got = fs::read(dir.join("resume.bin")).unwrap();
+        assert_eq!(got.len() as u64, total);
+        assert_eq!(got.as_slice(), expected.as_slice());
+
+        let _ = delete(&json!({"id": id, "delete_files": true}));
         stop_srv.store(true, Ordering::Relaxed);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);

@@ -4,11 +4,13 @@
 //! Dart 侧用一个 DynamicLibrary 打开 libnetpulse_core.so，发送 JSON 命令。
 
 mod diag;
+mod dl_sched;
 mod dns;
 mod download;
 mod http;
 pub mod ipdb;
 pub mod ipgeo;
+mod netfail;
 mod speed;
 mod webfetch;
 
