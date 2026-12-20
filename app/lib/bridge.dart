@@ -438,4 +438,16 @@ class NativeInfo {
       await _channel.invokeMethod('openUrl', {'url': url});
     } catch (_) {}
   }
+
+  /// 用系统默认应用打开本地文件；返回 null 表示成功，否则返回可直接展示的错误提示。
+  static Future<String?> openFile(String path) async {
+    try {
+      await _channel.invokeMethod('openFile', {'path': path});
+      return null;
+    } on PlatformException catch (e) {
+      return e.message?.trim().isNotEmpty == true ? e.message!.trim() : '无法打开文件';
+    } catch (_) {
+      return '当前平台不支持打开本地文件';
+    }
+  }
 }

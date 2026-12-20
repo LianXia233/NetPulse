@@ -1,6 +1,8 @@
 package com.netpulse.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +14,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.Settings
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -62,6 +66,7 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "openFile" -> openFile(call.argument<String>("path"), result)
                 "initialLink" -> result.success(takeLink(intent))
                 "selectDirectory" -> selectDirectory(result)
                 "prepareDownloadDir" -> prepareDownloadDir(result)
@@ -117,6 +122,54 @@ class MainActivity : FlutterActivity() {
         setIntent(intent)
         val link = takeLink(intent)
         if (link != null) channel?.invokeMethod("pushLink", link)
+    }
+
+    /// 用系统默认应用打开已下载文件；没有默认应用时交给系统选择器/系统工具兜底。
+    private fun openFile(path: String?, result: MethodChannel.Result) {
+        if (path.isNullOrBlank()) {
+            result.error("bad_path", "文件路径为空", null)
+            return
+        }
+        val file = File(path)
+        if (!file.exists() || !file.isFile) {
+            result.error("not_found", "文件不存在，可能已被移动或删除", null)
+            return
+        }
+        val uri = try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        } catch (e: Exception) {
+            result.error("uri_failed", "无法生成文件访问链接：${e.message ?: "未知错误"}", null)
+            return
+        }
+        val ext = file.extension.lowercase()
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        val view = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newRawUri(file.name, uri)
+        }
+        try {
+            startActivity(view)
+            result.success(true)
+        } catch (_: ActivityNotFoundException) {
+            // 没有处理该 MIME 的应用时，用系统选择器（系统工具）让用户手动选择打开方式。
+            val fallback = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                clipData = ClipData.newRawUri(file.name, uri)
+            }
+            try {
+                val chooser = Intent.createChooser(fallback, "选择打开方式").apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(chooser)
+                result.success(true)
+            } catch (e: Exception) {
+                result.error("no_app", "未找到可打开该文件的应用", null)
+            }
+        } catch (e: Exception) {
+            result.error("open_failed", e.message ?: "无法打开文件", null)
+        }
     }
 
     private fun ensureDownloadDir(): String? {

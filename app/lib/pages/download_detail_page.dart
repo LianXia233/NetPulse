@@ -81,6 +81,22 @@ class _DownloadDetailPageState extends State<DownloadDetailPage> {
     }
   }
 
+  /// 打开已完成任务：调用系统默认应用，或在无默认应用时调出系统选择器。
+  Future<void> _openFile() async {
+    final store = AppScope.of(context);
+    final d = _data ?? widget.snapshot;
+    final item = <String, dynamic>{
+      'id': widget.id,
+      'url': d?['url']?.toString() ?? '',
+      'name': (d?['name'] ?? widget.name).toString(),
+      'dir': widget.dir.isNotEmpty ? widget.dir : store.downloadDirEffective,
+      if (d?['path'] != null) 'path': d!['path'],
+    };
+    final err = await openDownloadedFile(item, store.downloadDirEffective);
+    if (!mounted || err == null) return;
+    pmToast(context, err);
+  }
+
   /// 删除当前任务：先探测磁盘产物，再让用户决定是否连文件一起删。
   Future<void> _deleteTask() async {
     final store = AppScope.of(context);
@@ -169,6 +185,8 @@ class _DownloadDetailPageState extends State<DownloadDetailPage> {
               title: d?['name']?.toString().isNotEmpty == true ? d!['name'].toString() : (widget.name.isEmpty ? '下载详情' : widget.name),
               subtitle: '任务 ${widget.id}',
               showBack: true,
+              titleFontSize: 21,
+              titleMaxLines: 1,
               actions: [
                 PmIconAction(icon: Icons.delete_outline_rounded, onTap: _deleteTask),
               ],
@@ -267,6 +285,14 @@ class _DownloadDetailPageState extends State<DownloadDetailPage> {
                         '块大小 ${formatBytes((d['chunk_size'] as num).toDouble())} · CDN 节点 ${cdn.length} 个 · DNS ${dnsServers.isEmpty ? '—' : dnsServers.length} 个'
                         '${dnsTotal > 1 ? '（$dnsTotal 台按线程分摊）' : ''}',
                         style: context.text.bodySmall?.copyWith(color: pm.muted),
+                      ),
+                    ],
+                    if (finished) ...[
+                      const SizedBox(height: 14),
+                      PmPrimaryButton(
+                        label: '打开文件',
+                        icon: Icons.open_in_new_rounded,
+                        onPressed: _openFile,
                       ),
                     ],
                   ],

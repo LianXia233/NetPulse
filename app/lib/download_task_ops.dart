@@ -42,6 +42,36 @@ String joinPath(String dir, String name) {
   return dir.endsWith('/') ? '$dir$name' : '$dir/$name';
 }
 
+/// 在磁盘上找到任务实际存在的成品文件，优先使用记录里的 path。
+Future<String?> resolveExistingTarget(
+  Map<String, dynamic> item,
+  String fallbackDir,
+) async {
+  final rawDir = (item['dir'] ?? '').toString().trim();
+  final dir = rawDir.isEmpty ? fallbackDir.trim() : rawDir;
+  final name = item['name']?.toString().trim() ?? '';
+  final candidates = <String>{};
+  final path = item['path']?.toString().trim() ?? '';
+  if (path.isNotEmpty) candidates.add(path);
+  if (dir.isNotEmpty && name.isNotEmpty) candidates.add(joinPath(dir, name));
+  for (final p in candidates) {
+    try {
+      if (await File(p).exists()) return p;
+    } catch (_) {}
+  }
+  return null;
+}
+
+/// 打开下载完成的文件；返回 null 表示已交给系统打开，否则返回错误提示。
+Future<String?> openDownloadedFile(
+  Map<String, dynamic> item,
+  String fallbackDir,
+) async {
+  final path = await resolveExistingTarget(item, fallbackDir);
+  if (path == null) return '文件不存在，可能已被移动或删除';
+  return NativeInfo.openFile(path);
+}
+
 /// 收集任务在磁盘上的成品与临时文件。
 Future<TaskFiles> probeTaskFiles(Map<String, dynamic> item, String fallbackDir) async {
   final rawDir = (item['dir'] ?? '').toString().trim();

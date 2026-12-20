@@ -9,12 +9,16 @@ class PmPageHeader extends StatelessWidget {
     this.subtitle,
     this.actions = const [],
     this.showBack = false,
+    this.titleFontSize = 30,
+    this.titleMaxLines = 2,
   });
 
   final String title;
   final String? subtitle;
   final List<Widget> actions;
   final bool showBack;
+  final double titleFontSize;
+  final int titleMaxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -39,15 +43,19 @@ class PmPageHeader extends StatelessWidget {
                 Text(
                   title,
                   style: context.text.headlineLarge?.copyWith(
-                    fontSize: 30,
-                    height: 1.1,
+                    fontSize: titleFontSize,
+                    height: 1.15,
                   ),
+                  maxLines: titleMaxLines,
+                  overflow: TextOverflow.ellipsis,
                 ),
                 if (subtitle != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 5),
                     child: Text(
                       subtitle!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: context.text.bodySmall?.copyWith(color: pm.muted),
                     ),
                   ),

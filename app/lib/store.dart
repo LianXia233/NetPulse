@@ -48,7 +48,7 @@ class HistoryRecord {
 }
 
 const String kDefaultDownloadDir = '/storage/emulated/0/Download/NetPulse';
-const String kAppVersion = '1.5.7';
+const String kAppVersion = '1.5.8';
 
 String _dnsKey(String value) {
   var key = value.trim().toLowerCase();
@@ -171,12 +171,40 @@ class AppStore extends ChangeNotifier {
 
   List<String> get speedEndpoints => endpoints;
 
+  Future<Map<String, dynamic>?> _readStateFile(String path) async {
+    try {
+      final file = File(path);
+      if (!await file.exists()) return null;
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is Map) return decoded.cast<String, dynamic>();
+    } catch (_) {}
+    return null;
+  }
+
   Future<void> load() async {
     _path = '${NativeInfo.filesDir}/netpulse_state.json';
-    try {
-      final file = File(_path);
-      if (await file.exists()) {
-        final j = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+    var j = await _readStateFile(_path);
+    if (j == null) {
+      // 主文件损坏或上次写入被中断时回退到上一次完整备份。
+      j = await _readStateFile('$_path.bak');
+      if (j != null) {
+        try {
+          await File(_path).writeAsString(jsonEncode(j), flush: true);
+        } catch (_) {}
+      }
+    }
+    if (j != null) {
+      // 先单独恢复下载记录，避免其它设置字段异常导致任务记录一起丢失。
+      try {
+        if (j['downloadRecords'] is List) {
+          downloadRecords = (j['downloadRecords'] as List)
+              .whereType<Map>()
+              .map((e) => e.cast<String, dynamic>())
+              .where((e) => (e['url']?.toString() ?? '').isNotEmpty)
+              .toList();
+        }
+      } catch (_) {}
+      try {
         themeMode = ThemeMode.values[(j['themeMode'] as int? ?? 0).clamp(0, 2)];
         seed = Color(j['seed'] as int? ?? kSeedColor.toARGB32());
         pureBlack = j['pureBlack'] == true;
@@ -254,13 +282,6 @@ class AppStore extends ChangeNotifier {
               .map((e) => HistoryRecord.fromJson(e.cast<String, dynamic>()))
               .toList();
         }
-        if (j['downloadRecords'] is List) {
-          downloadRecords = (j['downloadRecords'] as List)
-              .whereType<Map>()
-              .map((e) => e.cast<String, dynamic>())
-              .where((e) => (e['url']?.toString() ?? '').isNotEmpty)
-              .toList();
-        }
         if (j['pluginSettings'] is Map) {
           final raw = j['pluginSettings'] as Map;
           pluginSettings = {
@@ -276,57 +297,82 @@ class AppStore extends ChangeNotifier {
             (k, v) => MapEntry(k.toString(), v?.toString() ?? ''),
           );
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
     notifyListeners();
   }
 
-  Future<void> save() async {
+  Map<String, dynamic> _snapshotState() => {
+    'themeMode': themeMode.index,
+    'seed': seed.toARGB32(),
+    'pureBlack': pureBlack,
+    'useMbps': useMbps,
+    'pingCount': pingCount,
+    'workers': workers,
+    'durationSec': durationSec,
+    'sampleMs': sampleMs,
+    'endpoints': endpoints,
+    'dnsServers': dnsServers,
+    'uploadEndpoint': uploadEndpoint,
+    'uploadEndpoints': uploadEndpoints,
+    'downloadConnections': downloadConnections,
+    'downloadMaxTasks': downloadMaxTasks,
+    'downloadBlockKb': downloadBlockKb,
+    'downloadRetries': downloadRetries,
+    'downloadMirrors': downloadMirrors,
+    'downloadDns': downloadDns,
+    'downloadUserAgent': downloadUserAgent,
+    'downloadDir': downloadDir,
+    'downloadBind': downloadBind,
+    'speedBind': speedBind,
+    'downloadIpMode': downloadIpMode,
+    'speedIpMode': speedIpMode,
+    'downloadDnsMode': downloadDnsMode,
+    'speedDnsMode': speedDnsMode,
+    'ipdbUrl': ipdbUrl,
+    'ipApiEndpoint': ipApiEndpoint,
+    'browserHome': browserHome,
+    'browserUaMode': browserUaMode,
+    'browserUaCustom': browserUaCustom,
+    'browserJavaScript': browserJavaScript,
+    'browserSniff': browserSniff,
+    'browserIntercept': browserIntercept,
+    'userScriptsEnabled': userScriptsEnabled,
+    'history': history.map((e) => e.toJson()).toList(),
+    'downloadRecords': downloadRecords,
+    'pluginSettings': pluginSettings,
+    'pluginStorage': pluginStorage,
+  };
+
+  /// 原子落盘：先写临时文件并刷盘，再备份旧状态并替换主文件。
+  /// 所有 save 调用串行执行，避免并发写入把状态文件截断。
+  Future<void> _writeState() async {
     if (_path.isEmpty) return;
-    final j = {
-      'themeMode': themeMode.index,
-      'seed': seed.toARGB32(),
-      'pureBlack': pureBlack,
-      'useMbps': useMbps,
-      'pingCount': pingCount,
-      'workers': workers,
-      'durationSec': durationSec,
-      'sampleMs': sampleMs,
-      'endpoints': endpoints,
-      'dnsServers': dnsServers,
-      'uploadEndpoint': uploadEndpoint,
-      'uploadEndpoints': uploadEndpoints,
-      'downloadConnections': downloadConnections,
-      'downloadMaxTasks': downloadMaxTasks,
-      'downloadBlockKb': downloadBlockKb,
-      'downloadRetries': downloadRetries,
-      'downloadMirrors': downloadMirrors,
-      'downloadDns': downloadDns,
-      'downloadUserAgent': downloadUserAgent,
-      'downloadDir': downloadDir,
-      'downloadBind': downloadBind,
-      'speedBind': speedBind,
-      'downloadIpMode': downloadIpMode,
-      'speedIpMode': speedIpMode,
-      'downloadDnsMode': downloadDnsMode,
-      'speedDnsMode': speedDnsMode,
-      'ipdbUrl': ipdbUrl,
-      'ipApiEndpoint': ipApiEndpoint,
-      'browserHome': browserHome,
-      'browserUaMode': browserUaMode,
-      'browserUaCustom': browserUaCustom,
-      'browserJavaScript': browserJavaScript,
-      'browserSniff': browserSniff,
-      'browserIntercept': browserIntercept,
-      'userScriptsEnabled': userScriptsEnabled,
-      'history': history.map((e) => e.toJson()).toList(),
-      'downloadRecords': downloadRecords,
-      'pluginSettings': pluginSettings,
-      'pluginStorage': pluginStorage,
-    };
     try {
-      await File(_path).writeAsString(jsonEncode(j));
-    } catch (_) {}
+      final payload = jsonEncode(_snapshotState());
+      final tmp = File('$_path.tmp');
+      await tmp.writeAsString(payload, flush: true);
+      final target = File(_path);
+      if (await target.exists()) {
+        try {
+          await target.copy('$_path.bak');
+        } catch (_) {}
+      }
+      await tmp.rename(_path);
+    } catch (_) {
+      try {
+        await File(_path).writeAsString(jsonEncode(_snapshotState()), flush: true);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _saveQueue = Future<void>.value();
+
+  Future<void> save() {
+    if (_path.isEmpty) return Future<void>.value();
+    final next = _saveQueue.then((_) => _writeState(), onError: (_) => _writeState());
+    _saveQueue = next;
+    return next;
   }
 
   Map<String, String> pluginSettingsOf(String id) =>
@@ -580,9 +626,8 @@ class AppStore extends ChangeNotifier {
     if (index >= 0) {
       downloadRecords[index] = record;
     } else {
+      // 任务记录除非用户手动删除，否则永久保留，不按数量自动淘汰。
       downloadRecords.insert(0, record);
-      if (downloadRecords.length > 200)
-        downloadRecords.removeRange(200, downloadRecords.length);
     }
     if (persist) save();
     if (notify) notifyListeners();

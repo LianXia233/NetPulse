@@ -42,10 +42,15 @@ class _DownloadsPageState extends State<DownloadsPage> {
   Future<void> _refresh() async {
     if (_loading) return;
     _loading = true;
+    AppStore? store;
     try {
-      final store = AppScope.of(context);
-      final listR = await Core.callAsync('dl_list');
-      final live = _itemsOf(listR);
+      store = AppScope.of(context);
+      var live = <Map<String, dynamic>>[];
+      // 核心暂不可用时也要先展示本地持久化记录，避免重启后列表空白。
+      try {
+        final listR = await Core.callAsync('dl_list');
+        live = _itemsOf(listR);
+      } catch (_) {}
       var scanned = <Map<String, dynamic>>[];
       if (!_scanDone) {
         final dirs = <String>{store.downloadDirEffective};
@@ -53,13 +58,16 @@ class _DownloadsPageState extends State<DownloadsPage> {
           final d = rec['dir']?.toString() ?? '';
           if (d.isNotEmpty) dirs.add(d);
         }
+        var scanOk = true;
         for (final d in dirs) {
           try {
             final scanR = await Core.callAsync('dl_scan', {'dir': d});
             scanned.addAll(_itemsOf(scanR));
-          } catch (_) {}
+          } catch (_) {
+            scanOk = false;
+          }
         }
-        _scanDone = true;
+        if (scanOk) _scanDone = true;
       }
       if (!mounted) return;
       final now = DateTime.now();
@@ -115,15 +123,22 @@ class _DownloadsPageState extends State<DownloadsPage> {
       final persist = meaningful || now.difference(_lastPersist) > const Duration(seconds: 5);
       if (persist) {
         _lastPersist = now;
-        store.save();
+        await store.save();
       }
       final merged = _mergeRecords(store, live, scanned);
+      if (!mounted) return;
       setState(() {
         _items = merged;
         _loaded = true;
       });
     } catch (_) {
-      // 后台 isolate 调用失败时保留上一帧，避免列表闪空。
+      // 核心调用失败时保留上一帧；首次加载则退回到本地持久化记录。
+      if (mounted && !_loaded && store != null) {
+        setState(() {
+          _items = _mergeRecords(store!, const [], const []);
+          _loaded = true;
+        });
+      }
     } finally {
       _loading = false;
     }
@@ -303,6 +318,13 @@ class _DownloadsPageState extends State<DownloadsPage> {
     _lastPersist = DateTime.now();
     await Future<void>.delayed(const Duration(milliseconds: 250));
     if (mounted) await _refresh();
+  }
+
+  Future<void> _openFile(Map<String, dynamic> item) async {
+    final store = AppScope.of(context);
+    final err = await openDownloadedFile(item, store.downloadDirEffective);
+    if (!mounted || err == null) return;
+    pmToast(context, err);
   }
 
   void _openDetail(Map<String, dynamic> item) {
@@ -625,9 +647,10 @@ class _DownloadsPageState extends State<DownloadsPage> {
                   for (final item in _items)
                     Padding(
                       padding: const EdgeInsets.only(bottom: 10),
-                      child: _DownloadTile(
+                      child: DownloadTaskTile(
                         item: item,
                         onOpen: () => _openDetail(item),
+                        onOpenFile: () => _openFile(item),
                         onControl: (action) => _control(item, action),
                         onDelete: () => _confirmDelete(item),
                         accent: scheme.primary,
@@ -659,10 +682,13 @@ class _DownloadsPageState extends State<DownloadsPage> {
   }
 }
 
-class _DownloadTile extends StatelessWidget {
-  const _DownloadTile({
+/// 下载任务卡片：展示进度、状态与紧凑的操作按钮。
+class DownloadTaskTile extends StatelessWidget {
+  const DownloadTaskTile({
+    super.key,
     required this.item,
     required this.onOpen,
+    required this.onOpenFile,
     required this.onControl,
     required this.onDelete,
     required this.accent,
@@ -670,6 +696,7 @@ class _DownloadTile extends StatelessWidget {
 
   final Map<String, dynamic> item;
   final VoidCallback onOpen;
+  final Future<void> Function() onOpenFile;
   final Future<void> Function(String action) onControl;
   final Future<void> Function() onDelete;
   final Color accent;
@@ -781,6 +808,7 @@ class _DownloadTile extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Text(
                 '${(pct * 100).toStringAsFixed(pct >= 1 ? 0 : 1)}%',
@@ -790,10 +818,18 @@ class _DownloadTile extends StatelessWidget {
               Expanded(
                 child: Wrap(
                   alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 6,
                   runSpacing: 6,
                   children: [
-                    if (status == 'queued' ||
+                    if (status == 'done')
+                      _MiniAction(
+                        label: '打开',
+                        icon: Icons.open_in_new_rounded,
+                        emphasized: true,
+                        onTap: () { onOpenFile(); },
+                      )
+                    else if (status == 'queued' ||
                         status == 'probing' ||
                         status == 'running' ||
                         status == 'downloading' ||
@@ -842,30 +878,45 @@ class _DownloadTile extends StatelessWidget {
 }
 
 class _MiniAction extends StatelessWidget {
-  const _MiniAction({required this.label, required this.icon, required this.onTap, this.danger = false});
+  const _MiniAction({
+    required this.label,
+    required this.icon,
+    required this.onTap,
+    this.danger = false,
+    this.emphasized = false,
+  });
 
   final String label;
   final IconData icon;
   final VoidCallback onTap;
   final bool danger;
+  final bool emphasized;
 
   @override
   Widget build(BuildContext context) {
     final pm = context.pm;
-    final color = danger ? pm.warn : context.scheme.primary;
+    final base = danger ? pm.warn : context.scheme.primary;
+    final color = emphasized ? Colors.white : base;
     return PmPressable(
       onTap: onTap,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
         decoration: ShapeDecoration(
-          color: color.withValues(alpha: context.isDark ? 0.16 : 0.09),
+          color: emphasized
+              ? base
+              : base.withValues(alpha: context.isDark ? 0.18 : 0.10),
           shape: const StadiumBorder(),
         ),
         child: Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
             Icon(icon, size: 14, color: color),
             const SizedBox(width: 4),
-            Text(label, style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w600)),
+            Text(
+              label,
+              maxLines: 1,
+              style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.w600),
+            ),
           ],
         ),
       ),

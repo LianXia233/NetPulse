@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'bridge.dart';
@@ -57,7 +59,7 @@ class PmApp extends StatelessWidget {
             seed: store.seed,
             pureBlack: store.pureBlack,
           ),
-          home: const HomeShell(),
+          home: HomeShell(store: store),
         ),
         );
       },
@@ -66,19 +68,22 @@ class PmApp extends StatelessWidget {
 }
 
 class HomeShell extends StatefulWidget {
-  const HomeShell({super.key});
+  const HomeShell({super.key, required this.store});
+
+  final AppStore store;
 
   @override
   State<HomeShell> createState() => _HomeShellState();
 }
 
-class _HomeShellState extends State<HomeShell> {
+class _HomeShellState extends State<HomeShell> with WidgetsBindingObserver {
   int _index = 0;
   late final PageController _controller = PageController();
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     NativeInfo.pushedLink.addListener(_onPushedLink);
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final link = await NativeInfo.takeInitialLink();
@@ -103,9 +108,20 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     NativeInfo.pushedLink.removeListener(_onPushedLink);
     _controller.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 切后台/被系统回收前把下载记录等状态完整落盘，下次打开仍能查看。
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(widget.store.save());
+    }
   }
 
   void _go(int index) {
